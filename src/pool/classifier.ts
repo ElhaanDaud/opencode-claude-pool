@@ -278,6 +278,21 @@ function accountDisabledMarker(bodyText: unknown): string | undefined {
   }
 }
 
+/** Fast mode is billed to usage credits, not the plan's windows: refusing it says nothing about the account. */
+function refusesFastMode(bodyText: unknown): boolean {
+  try {
+    if (typeof bodyText !== "string") return false;
+    const parsed = JSON.parse(bodyText) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return false;
+    const error = Reflect.get(parsed, "error");
+    if (typeof error !== "object" || error === null) return false;
+    const message = Reflect.get(error, "message");
+    return typeof message === "string" && /\bfast[ -]mode\b/i.test(message);
+  } catch {
+    return false;
+  }
+}
+
 function safeDurationMs(seconds: number): number {
   const milliseconds = seconds * 1000;
   return Number.isFinite(milliseconds) ? milliseconds : Number.MAX_SAFE_INTEGER;
@@ -388,6 +403,14 @@ function classifyInternal(input: ClassifyInput): RotationDecision {
   }
 
   if (status === 429) {
+    if (refusesFastMode(input.bodyText)) {
+      return {
+        action: "PASS_THROUGH",
+        reason: "Fast mode refused; the account's other requests are unaffected",
+        source: "body-hint",
+      };
+    }
+
     const retryAfter = resolveRetryAfter(input.headers, now);
     const unifiedReset = resolveUnifiedReset(input.headers, now);
     const reset =

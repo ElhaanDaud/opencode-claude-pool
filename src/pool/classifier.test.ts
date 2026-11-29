@@ -296,6 +296,32 @@ describe("classify", () => {
     assert.equal(decision.action, "ROTATE_COOLDOWN");
     assert.equal(decision.until, NOW + DEFAULT_UNKNOWN_COOLDOWN_MS);
   });
+
+  it("passes a fast-mode credit refusal through instead of cooling the account", () => {
+    const decision = classify(input({
+      headers: { "retry-after": String(36 * 3600) },
+      bodyText: JSON.stringify({
+        type: "error",
+        error: { type: "rate_limit_error", message: "Usage credits are required for fast mode." },
+      }),
+    }));
+
+    assert.equal(decision.action, "PASS_THROUGH");
+    assert.equal(decision.until, undefined);
+  });
+
+  it("still cools an account whose limit message only says requests came too fast", () => {
+    const decision = classify(input({
+      headers: { "retry-after": "3600" },
+      bodyText: JSON.stringify({
+        type: "error",
+        error: { type: "rate_limit_error", message: "Requests are arriving too fast." },
+      }),
+    }));
+
+    assert.equal(decision.action, "ROTATE_COOLDOWN");
+    assert.equal(decision.until, NOW + 3_600_000);
+  });
 });
 
 describe("usage window hints", () => {

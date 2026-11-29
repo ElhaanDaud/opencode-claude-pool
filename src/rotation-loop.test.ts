@@ -75,6 +75,11 @@ const RATE_LIMITED: Reply = {
   body: errorBody("rate_limit_error", "limit"),
   headers: { "retry-after": "3600" },
 };
+const FAST_MODE_REFUSED: Reply = {
+  status: 429,
+  body: errorBody("rate_limit_error", "Usage credits are required for fast mode."),
+  headers: { "retry-after": String(36 * 3600) },
+};
 const BAD_REQUEST: Reply = { status: 400, body: errorBody("invalid_request_error", "bad field") };
 const OK: Reply = { status: 200, body: "event: message_stop\ndata: {}\n\n" };
 
@@ -204,6 +209,16 @@ describe("pool rotation: upstream requests", () => {
     assert.equal(status, 200);
     assert.deepEqual(tried, ["alice", "bob"]);
     assert.deepEqual(timeouts, [false, false]);
+  });
+});
+
+describe("pool rotation: fast mode", () => {
+  it("hands a fast-mode credit refusal back without cooling the account", async () => {
+    const { status, tried } = await sendWith({ alice: FAST_MODE_REFUSED, bob: OK });
+
+    assert.equal(status, 429);
+    assert.deepEqual(tried, ["alice"]);
+    assert.equal(accountState("alice")?.cooldownUntil, null);
   });
 });
 
