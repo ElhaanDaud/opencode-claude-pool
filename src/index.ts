@@ -315,6 +315,13 @@ export function supportsAdaptiveThinking(model: unknown): boolean {
   return typeof model === "string" && ADAPTIVE_THINKING_MODELS.some((m) => model.includes(m));
 }
 
+// OpenCode 1 caps every response at 32000 tokens whatever the model allows.
+// Thinking counts toward it, so a hard step can spend it all before writing a
+// word, and OpenCode takes the cut-off response for a finished turn. All
+// adaptive-thinking models allow 128000.
+const HOST_OUTPUT_CAP = 32_000;
+const ADAPTIVE_MODEL_MAX_OUTPUT = 128_000;
+
 const EFFORTS_ABOVE_HIGH = new Set(["xhigh", "max"]);
 
 interface ThinkingRules {
@@ -1166,6 +1173,12 @@ export async function prepareRequest(
       const afterModelRules = JSON.stringify({ thinking: parsed.thinking, output_config: parsed.output_config });
       if (afterModelRules !== beforeModelRules) {
         change("thinking/output_config", JSON.parse(beforeModelRules), JSON.parse(afterModelRules), "compatibility", `${parsed.model} rejects the settings sent`);
+      }
+
+      // Any other number is a choice (OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX, say) and stands.
+      if (supportsThinking && parsed.stream === true && parsed.max_tokens === HOST_OUTPUT_CAP) {
+        parsed.max_tokens = ADAPTIVE_MODEL_MAX_OUTPUT;
+        change("max_tokens", HOST_OUTPUT_CAP, ADAPTIVE_MODEL_MAX_OUTPUT, "default", "OpenCode's fixed cap, which thinking alone can use up");
       }
 
       if (!parsed.metadata) parsed.metadata = {};

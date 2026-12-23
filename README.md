@@ -228,6 +228,8 @@ The bridge ships a fallback catalog, used only for model IDs that OpenCode's own
 - On older models `temperature` is forced to `1` whenever thinking is enabled or adaptive, which the API requires.
 - A forced `tool_choice` (`any`, or a named `tool`) can't be combined with thinking, so the forced tool wins: no thinking is injected, and the caller's `enabled` or `adaptive` thinking becomes `disabled`. A named tool is renamed to its Claude Code name. Opus and Sonnet 5.5 and later, and Fable and Mythos 5.1 and later, don't support forced tools at all, so there the forced `tool_choice` is dropped instead and thinking kept; Fable 5 and Mythos 5 keep both; `auto` and `none` still pass through. The log says so once per model, since the model may then answer without calling the tool.
 
+OpenCode 1 caps every response at 32,000 output tokens, thinking included, whatever the model allows. A hard step at high effort can spend all of that on thinking, and OpenCode then ends the turn with nothing written. On models with adaptive thinking the bridge raises that cap to the 128,000 they allow. Any other `max_tokens` is sent as is, so set `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX` to choose your own limit.
+
 Defaults apply only where the caller chose nothing: adaptive `thinking` on models that support it, `output_config.effort` of `medium` (`ANTHROPIC_DEFAULT_EFFORT`), and a `context_management` edit that clears old thinking, added only when thinking is on. A caller that set a temperature other than 1 keeps it and gets no default thinking, on the older models that accept one. Every setting the bridge sets or changes is recorded with its reason (`default` or `compatibility`) in the [request trace](#request-trace).
 
 ### Dynamic fingerprint computation
@@ -519,7 +521,7 @@ reports its results by kind of evidence, with what it leaves out:
 | Class | What it is | How to run | Last run (23 Dec 2026; native and Bun: 13 Nov 2026) |
 |---|---|---|---|
 | fixture | in-process unit tests on fixed inputs | `npm test` | 328/328 |
-| injected-boundary | fake servers, stubbed `security`, fault injection at one boundary | `npm test` | 325/325 |
+| injected-boundary | fake servers, stubbed `security`, fault injection at one boundary | `npm test` | 326/326 |
 | process | real child processes racing on real lock, journal and store files, and `verify:build` in a scratch checkout | `npm test` | 96/96 |
 | native | the pool's macOS Keychain backend against a temporary keychain it creates and deletes | `npm run test:native` | 2/2 |
 | real host | OpenCode 1.19.6 + OhMyOpenCode 4.19.4 against a fake API, API key vs OAuth: skills, commands, grep, bash, read, MCP, category/subagent/background/continuation tasks, invalid input | `node scripts/qa-opencode1.mjs` | 36/36 |

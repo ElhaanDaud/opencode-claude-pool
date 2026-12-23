@@ -767,6 +767,16 @@ describe("request policy", () => {
     }
   });
 
+  it("lifts OpenCode's fixed 32000-token cap, which thinking alone can use up, and no other limit", async () => {
+    const sentLimit = async (body: Record<string, unknown>) =>
+      (await send([OK], { ...plain, stream: true, max_tokens: 32_000, ...body })).sent[0]!.max_tokens;
+
+    for (const model of ["claude-opus-5-6", "claude-sonnet-4-6"]) assert.equal(await sentLimit({ model }), 128_000, model);
+    assert.equal(await sentLimit({ model: "claude-opus-5-6", max_tokens: 50_000 }), 50_000);
+    assert.equal(await sentLimit({ model: "claude-opus-5-6", stream: false }), 32_000);
+    assert.equal(await sentLimit({ model: "claude-haiku-4-5-20251001" }), 32_000);
+  });
+
   it("keeps the caller's temperature instead of the bridge's default thinking, and records what it set", async () => {
     const trace = path.join(home, "trace.jsonl");
     process.env.ANTHROPIC_TRACE_PATH = trace;
