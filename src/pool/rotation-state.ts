@@ -49,8 +49,12 @@ interface LockPayload {
   acquiredAt: number;
   /** Distinguishes our lock from a replacement, for safe reclaim and release. */
   nonce: string;
-  /** The holder's start time as `ps` reports it: tells the holder from a later process given its pid. */
-  startedAt?: string;
+  /**
+   * The holder's start time as `ps` reports it in UTC: tells the holder from a
+   * later process given its pid. Older versions wrote `startedAt` in their own
+   * time zone and language, which can't be compared, so that field is ignored.
+   */
+  startedUtc?: string;
 }
 
 /** As `ps` reports it, or null where it can't. The kernel's record, so a clock change can't alter it. */
@@ -60,11 +64,21 @@ function processStart(pid: number): string | null {
       encoding: "utf8",
       timeout: 2000,
       stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
     }).trim();
     return out || null;
   } catch {
     return null;
   }
+}
+
+/** Linux derives the time from the boot clock, so one process can read a second apart. */
+const START_TOLERANCE_MS = 2_000;
+
+function sameStart(left: string, right: string): boolean {
+  const apart = Math.abs(Date.parse(`${left} UTC`) - Date.parse(`${right} UTC`));
+  // A time that can't be parsed proves nothing, so the holder counts as alive.
+  return !(apart > START_TOLERANCE_MS);
 }
 
 let ownStart: string | null | undefined;
@@ -246,13 +260,13 @@ export function createRotationStateStore(opts: RotationStateStoreOptions) {
   /** Atomically create the lockfile. Returns our nonce, or null if held. */
   function tryCreateLock(): string | null {
     const nonce = randomUUID();
-    const startedAt = ownStartTime();
+    const startedUtc = ownStartTime();
     const payload: LockPayload = {
       pid: process.pid,
       hostname: os.hostname(),
       acquiredAt: clock(),
       nonce,
-      ...(startedAt ? { startedAt } : {}),
+      ...(startedUtc ? { startedUtc } : {}),
     };
     let fd: number;
     try {
@@ -298,8 +312,10 @@ export function createRotationStateStore(opts: RotationStateStoreOptions) {
    * permanently bricks it. So on this host we require proof the process is
    * actually gone. A lock from another host is unverifiable, so it falls back
    * to the age heuristic.
+   *
+   * `starts` keeps one wait from running `ps` on every poll.
    */
-  function holderIsGone(payload: LockPayload): boolean {
+  function holderIsGone(payload: LockPayload, starts: Map<number, string | null>): boolean {
     if (payload.hostname !== os.hostname()) return true;
     try {
       process.kill(payload.pid, 0);
@@ -309,9 +325,13 @@ export function createRotationStateStore(opts: RotationStateStoreOptions) {
     }
     // Something runs under that pid, but pids are reused, after a reboot most of
     // all: a process that started at another time is not the holder.
-    if (typeof payload.startedAt !== "string") return false;
-    const current = processStart(payload.pid);
-    return current !== null && current !== payload.startedAt;
+    if (typeof payload.startedUtc !== "string") return false;
+    let current = starts.get(payload.pid);
+    if (current === undefined) {
+      current = processStart(payload.pid);
+      starts.set(payload.pid, current);
+    }
+    return current !== null && !sameStart(current, payload.startedUtc);
   }
 
   function tryReclaimStale(observed: Buffer, identity?: fs.Stats): boolean {
@@ -343,6 +363,7 @@ export function createRotationStateStore(opts: RotationStateStoreOptions) {
   async function acquire(): Promise<string> {
     ensureDir();
     const deadline = clock() + lockTimeoutMs;
+    const starts = new Map<number, string | null>();
 
     for (;;) {
       const nonce = tryCreateLock();
@@ -364,7 +385,7 @@ export function createRotationStateStore(opts: RotationStateStoreOptions) {
           // The lock may have disappeared; the deadline still applies.
           if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         }
-      } else if (clock() - existing.acquiredAt > staleLockMs && holderIsGone(existing)) {
+      } else if (clock() - existing.acquiredAt > staleLockMs && holderIsGone(existing, starts)) {
         if (tryReclaimStale(raw)) {
           const reclaimed = tryCreateLock();
           if (reclaimed) return reclaimed;

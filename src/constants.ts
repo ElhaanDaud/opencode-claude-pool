@@ -43,8 +43,10 @@ function detectClaudeVersion(): string {
   return FALLBACK_CLI_VERSION;
 }
 
-let cliVersion = process.env.ANTHROPIC_CLI_VERSION || detectClaudeVersion();
-let versionCheckedAt = Date.now();
+// Detected on first use, not on import: OpenCode 2 waits only about 5s for a
+// plugin to load before it answers without its login method.
+let cliVersion: string | undefined;
+let versionCheckedAt = 0;
 
 function recheckVersionInBackground(index = 0): void {
   if (index >= CLAUDE_BINARIES.length) return;
@@ -57,6 +59,10 @@ function recheckVersionInBackground(index = 0): void {
 
 // Not a const: Claude Code auto-updates under us and the API gates models on this.
 export function getCliVersion(): string {
+  if (cliVersion === undefined) {
+    cliVersion = process.env.ANTHROPIC_CLI_VERSION || detectClaudeVersion();
+    versionCheckedAt = Date.now();
+  }
   if (!process.env.ANTHROPIC_CLI_VERSION && Date.now() - versionCheckedAt > VERSION_RECHECK_MS) {
     versionCheckedAt = Date.now();
     recheckVersionInBackground();

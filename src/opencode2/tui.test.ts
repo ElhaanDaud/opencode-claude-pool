@@ -168,14 +168,16 @@ test("setup toasts through context.ui.toast, deduped, and never throws", async (
   const file = path.join(dir, "state.json");
   const prevEnv = process.env.CLAUDE_POOL_STATE_PATH;
   process.env.CLAUDE_POOL_STATE_PATH = file;
+  // Read by setup itself, so the change below is diffed against it however slow the machine.
+  fs.writeFileSync(file, JSON.stringify({ activeLabel: "a", accounts: { a: {} } }));
   const shown: string[] = [];
   const cleanup = tui.setup({ ui: { toast: { show: (o) => void shown.push(o.message) } } });
   try {
     assert.equal(typeof cleanup, "function");
-    fs.writeFileSync(file, JSON.stringify({ activeLabel: "a", accounts: { a: {} } }));
-    await new Promise((r) => setTimeout(r, 400));
     fs.writeFileSync(file, JSON.stringify({ activeLabel: "a", accounts: { a: {}, b: {} } }));
-    await new Promise((r) => setTimeout(r, 400));
+    for (const deadline = Date.now() + 15_000; shown.length === 0 && Date.now() < deadline;) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
     assert.deepEqual(shown, ['Added "b" to the pool']);
     assert.equal(tui.id, "opencode-claude-bridge");
   } finally {

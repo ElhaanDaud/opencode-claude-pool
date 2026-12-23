@@ -47,6 +47,9 @@ if (!path.isAbsolute(options.dist) || !['oauth', 'apikey', 'both'].includes(opti
 const model = 'anthropic/claude-sonnet-4-6';
 const names = { task: 'Agent', skill: 'Skill', grep: 'Grep', bash: 'Bash', read: 'Read', write: 'Write', edit: 'Edit', glob: 'Glob', webfetch: 'WebFetch', question: 'AskUserQuestion', todowrite: 'TodoWrite', plan_enter: 'EnterPlanMode', plan_exit: 'ExitPlanMode' };
 const marker = 'QA-BASH-4817';
+// Generous: OpenCode 1's first start installs a package into the fresh config folder,
+// which alone took 4 minutes in a Linux container.
+const runTimeoutMs = 10 * 60_000;
 const checks = [];
 let interrupted = false;
 let stopActive = () => {};
@@ -208,7 +211,7 @@ async function runMode(mode) {
       stopActive = () => { if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} } };
       let output = '', timedOut = false;
       child.stdout.on('data', (c) => { output += c; }); child.stderr.on('data', (c) => { output += c; });
-      const timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 140000);
+      const timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, runTimeoutMs);
       child.on('error', (error) => { clearTimeout(timer); resolve({ output: output + String(error), code: null, timedOut }); });
       child.on('close', (code) => { clearTimeout(timer); resolve({ output, code, timedOut }); });
     });

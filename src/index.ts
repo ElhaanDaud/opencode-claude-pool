@@ -7,7 +7,6 @@ import {
   exchangeCodeForTokens,
   parseAuthCode,
   parsePastedState,
-  refreshTokens,
   startOAuthCallbackServer,
 } from "./oauth.js";
 import { getClaudeTokens } from "./keychain.js";
@@ -40,7 +39,7 @@ import {
   scrubAbsentToolReferences,
 } from "./claude-tools.js";
 import type { ToolDefinition } from "./claude-tools.js";
-import { translateJsonResponse, translateSseStream } from "./stream.js";
+import { ownEntry, translateJsonResponse, translateSseStream } from "./stream.js";
 import { repairToolPairs } from "./history.js";
 import type { HistoryRepairs } from "./history.js";
 import {
@@ -50,6 +49,7 @@ import {
 import type { ChangeReason, RequestEvent, SettingChange } from "./request-policy.js";
 import { MAX_RESPONSE_RETRIES, MAX_RETRY_DELAY_MS, RETRYABLE_STATUSES, getResponseRetryDelayMs } from "./retry.js";
 import { buildPoolBusyResponse, buildPoolExhaustedResponse, createPool } from "./pool/bridge.js";
+import { TRANSIENT_REFRESH_COOLDOWN_MS, refreshWasRejected } from "./pool/manager.js";
 import { LockTimeoutError, createRotationStateStore, defaultLockPath, defaultStatePath } from "./pool/rotation-state.js";
 import { truncate } from "./pool/dashboard.js";
 import { autoEnrollIfNew, labelSharingClaudeCliLogin, sharedLoginWarning } from "./pool/enroll.js";
@@ -296,15 +296,18 @@ export function rewriteSystemBlocksForModel(
   });
 }
 
-// Explicit allowlist: Haiku 4.5 and older sonnet variants (e.g. claude-sonnet-4-5)
-// reject the field entirely. Opus 4.x and Sonnet 4.6 are confirmed; Fable 5.x,
-// Opus 5.x, Sonnet 5 and Haiku 5.5 are documented as adaptive-thinking models.
+// Explicit allowlist: every other model, Opus 4.5 and Haiku 4.5 included, rejects
+// adaptive thinking. What each model accepts is from
+// platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration.
 const ADAPTIVE_THINKING_MODELS = [
-  "claude-opus-4",
+  "claude-opus-4-6",
+  "claude-opus-4-7",
+  "claude-opus-4-8",
   "claude-sonnet-4-6",
   "claude-opus-5",
   "claude-sonnet-5",
   "claude-fable-5",
+  "claude-mythos-5",
   "claude-haiku-5",
 ];
 
@@ -314,51 +317,56 @@ export function supportsAdaptiveThinking(model: unknown): boolean {
 
 const EFFORTS_ABOVE_HIGH = new Set(["xhigh", "max"]);
 
-// Sonnet 5.5 can't turn thinking off: it rejects {type:"disabled"}, and "between_tools"
-// is its lowest setting.
-function canDisableThinking(model: unknown): boolean {
-  return !(typeof model === "string" && model.startsWith("claude-sonnet-5-5"));
+interface ThinkingRules {
+  /** Rejects {type:"enabled"} (budget_tokens), and any temperature but 1. */
+  adaptiveOnly: boolean;
+  /** Rejects {type:"disabled"}. */
+  alwaysThinks: boolean;
+  /** Rejects tool_choice any/tool whatever the thinking. */
+  rejectsForcedTool: boolean;
+  /** Has {type:"between_tools"}, its lowest setting, in place of "disabled". */
+  betweenTools: boolean;
+  /** Accepts "disabled" only at high effort or below. */
+  disabledUpToHigh: boolean;
 }
 
-// Sonnet 5.5 rejects thinking:{type:"disabled"} and {type:"enabled"} (budget_tokens; omo
-// builds it for metis, momus and sisyphus-junior) with a 400. "enabled" becomes adaptive;
-// "between_tools" is its lowest thinking setting, accepts no other thinking field, and 400s
-// at xhigh/max effort.
-export function normalizeThinkingForSonnet55(parsed: {
+function thinkingRules(model: unknown): ThinkingRules {
+  const match = typeof model === "string"
+    ? /claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2})(?!\d))?/.exec(model) : null;
+  if (!match) return { adaptiveOnly: false, alwaysThinks: false, rejectsForcedTool: false, betweenTools: false, disabledUpToHigh: false };
+  const family = match[1]!;
+  const version = Number(match[2]) * 100 + Number(match[3] ?? 0);
+  const topTier = family === "fable" || family === "mythos";
+  const since55 = (family === "opus" || family === "sonnet") && version >= 505;
+  return {
+    adaptiveOnly: version >= 407,
+    alwaysThinks: topTier || since55,
+    rejectsForcedTool: (topTier && version >= 501) || since55,
+    betweenTools: family === "sonnet" && version === 505,
+    disabledUpToHigh: (family === "opus" && version === 500) || (family === "haiku" && version >= 505),
+  };
+}
+
+/** Change a thinking setting this model answers with a 400 to the nearest one it accepts. */
+export function normalizeThinkingForModel(parsed: {
   model?: unknown;
   thinking?: { type?: string; [key: string]: unknown };
   output_config?: { effort?: string; [key: string]: unknown };
 }): void {
-  if (typeof parsed.model !== "string" || !parsed.model.startsWith("claude-sonnet-5-5")) return;
-  if (parsed.thinking?.type === "enabled") {
+  const rules = thinkingRules(parsed.model);
+  if (parsed.thinking?.type === "enabled" && rules.adaptiveOnly) {
     const { budget_tokens, ...rest } = parsed.thinking;
     parsed.thinking = { ...rest, type: "adaptive" };
     return;
   }
-  if (parsed.thinking?.type === "disabled") parsed.thinking = { type: "between_tools" };
-  if (parsed.thinking?.type !== "between_tools") return;
-  parsed.thinking = { type: "between_tools" };
-  if (parsed.output_config?.effort && EFFORTS_ABOVE_HIGH.has(parsed.output_config.effort)) {
-    parsed.output_config.effort = "high";
+  if (parsed.thinking?.type === "disabled" && rules.alwaysThinks) {
+    parsed.thinking = { type: rules.betweenTools ? "between_tools" : "adaptive" };
   }
-}
-
-// Haiku 5.5 400s on thinking:{type:"enabled"} (budget_tokens; omo sends it for some Claude
-// agents), so that becomes adaptive. "disabled" works at high effort or below, takes no
-// other thinking field, and 400s at xhigh/max.
-export function normalizeThinkingForHaiku55(parsed: {
-  model?: unknown;
-  thinking?: { type?: string; [key: string]: unknown };
-  output_config?: { effort?: string; [key: string]: unknown };
-}): void {
-  if (typeof parsed.model !== "string" || !parsed.model.startsWith("claude-haiku-5-5")) return;
-  if (parsed.thinking?.type === "enabled") {
-    const { budget_tokens, ...rest } = parsed.thinking;
-    parsed.thinking = { ...rest, type: "adaptive" };
-    return;
-  }
-  if (parsed.thinking?.type !== "disabled") return;
-  parsed.thinking = { type: "disabled" };
+  const off = (rules.betweenTools && parsed.thinking?.type === "between_tools")
+    || (rules.disabledUpToHigh && parsed.thinking?.type === "disabled");
+  if (!off) return;
+  // Neither takes another thinking field, nor effort above high.
+  parsed.thinking = { type: parsed.thinking!.type };
   if (parsed.output_config?.effort && EFFORTS_ABOVE_HIGH.has(parsed.output_config.effort)) {
     parsed.output_config.effort = "high";
   }
@@ -402,7 +410,7 @@ export function getClaudeToolsForActiveOpenCodeTools(
     const name = getToolName(tool);
     if (!name) continue;
 
-    const claudeName = ACTIVE_TOOL_SCHEMA_NAME_MAP[name];
+    const claudeName = ownEntry(ACTIVE_TOOL_SCHEMA_NAME_MAP, name);
     if (claudeName && !names.has(claudeName)) {
       const claudeTool = claudeToolsByName.get(claudeName);
       if (!claudeTool) continue;
@@ -438,8 +446,8 @@ export function getClaudeToolsForActiveOpenCodeTools(
   }
 
   // Claude core tools first, then custom/MCP tools, each sorted: matches
-  // Claude Code's wire order and keeps the serialized prefix byte-stable, since
-  // the bridge strips cache_control and relies on implicit prefix caching.
+  // Claude Code's wire order and keeps the serialized prefix byte-stable, so
+  // the prompt cache still matches it.
   const byName = (x: ToolDefinition, y: ToolDefinition) => x.name.localeCompare(y.name);
   const isCore = (tool: ToolDefinition) => coreNames.has(tool.name);
   const selected = Array.from(selectedToolsByName.values())
@@ -459,7 +467,7 @@ export function getDeclaredFieldsForActiveOpenCodeTools(
   const inbound = getInboundToolNameMapForActiveOpenCodeTools(tools);
   for (const tool of tools) {
     const name = getToolName(tool);
-    const claudeName = name ? ACTIVE_TOOL_SCHEMA_NAME_MAP[name] : undefined;
+    const claudeName = name ? ownEntry(ACTIVE_TOOL_SCHEMA_NAME_MAP, name) : undefined;
     if (!claudeName || inbound[claudeName] !== name) continue;
     const schema = getToolInputSchema(tool);
     if (!schema) continue;
@@ -492,7 +500,7 @@ export function getInboundToolNameMapForActiveOpenCodeTools(
   for (const tool of tools) {
     const name = getToolName(tool);
     if (!name) continue;
-    const claudeName = ACTIVE_TOOL_SCHEMA_NAME_MAP[name];
+    const claudeName = ownEntry(ACTIVE_TOOL_SCHEMA_NAME_MAP, name);
     if (claudeName && !names.has(claudeName)) inboundToolNameMap[claudeName] = name;
   }
 
@@ -609,7 +617,7 @@ function openBrowser(url: string): void {
         ["open", () => execFileSync("/usr/bin/open", [url], { timeout: 3000 })],
         ["osascript", () => execFileSync("/usr/bin/osascript", ["-e", `open location "${url}"`], { timeout: 3000 })],
       ];
-      for (const [name, attempt] of attempts) {
+      for (const [, attempt] of attempts) {
         try { attempt(); break; }
         catch {}
       }
@@ -621,7 +629,7 @@ function openBrowser(url: string): void {
         ["xdg-open", () => execFileSync("/usr/bin/xdg-open", [url], { timeout: 3000 })],
         ["open", () => execFileSync("/usr/bin/open", [url], { timeout: 3000 })],
       ];
-      for (const [name, attempt] of attempts) {
+      for (const [, attempt] of attempts) {
         try { attempt(); break; }
         catch {}
       }
@@ -714,7 +722,7 @@ function deduplicatePrefix(text: string): string {
 
 export function mapOutboundToolName(name: string | undefined): string | undefined {
   if (!name) return name;
-  return OUTBOUND_TOOL_NAME_MAP[name] || name;
+  return ownEntry(OUTBOUND_TOOL_NAME_MAP, name) || name;
 }
 
 const OPENCODE_CONTINUATION_NUDGE = "Continue with your tasks.";
@@ -1087,36 +1095,38 @@ export async function prepareRequest(
       // The API rejects a forced tool_choice (any/tool) alongside enabled or
       // adaptive thinking, and it prefills the forced tool call, so nothing
       // could be thought before it anyway. The forced tool wins: inject no
-      // thinking, and turn the caller's own off. Models that can't turn
-      // thinking off drop the forced choice instead and keep thinking.
+      // thinking, and turn the caller's own off. Models that reject forced
+      // tools drop the forced choice instead and keep thinking.
+      const rules = thinkingRules(parsed.model);
       let forcesTool = parsed.tool_choice?.type === "any" || parsed.tool_choice?.type === "tool";
-      if (forcesTool && !canDisableThinking(parsed.model)) {
-        change("tool_choice", parsed.tool_choice, undefined, "compatibility", `${parsed.model} can't turn thinking off, which a forced tool choice needs`);
-        if (once(`forced-choice:${parsed.model}`)) log("warn", `[opencode-claude-bridge] ${parsed.model} can't turn thinking off, so a forced tool_choice is sent as auto: the model may answer without calling the tool`);
+      if (forcesTool && rules.rejectsForcedTool) {
+        change("tool_choice", parsed.tool_choice, undefined, "compatibility", `${parsed.model} doesn't support forced tool use`);
+        if (once(`forced-choice:${parsed.model}`)) log("warn", `[opencode-claude-bridge] ${parsed.model} doesn't support forced tool use, so a forced tool_choice is sent as auto: the model may answer without calling the tool`);
         delete parsed.tool_choice;
         forcesTool = false;
       }
       const supportsThinking = supportsAdaptiveThinking(parsed.model);
       // A temperature the caller chose outranks the bridge's default thinking,
-      // which would force it to 1. Models that can't turn thinking off think anyway.
-      const callerSampling = parsed.temperature !== undefined && parsed.temperature !== 1 && canDisableThinking(parsed.model);
+      // which would force it to 1. Newer models accept no other temperature.
+      const callerSampling = parsed.temperature !== undefined && parsed.temperature !== 1 && !rules.adaptiveOnly;
       if (!parsed.thinking && supportsThinking && !forcesTool && !callerSampling) {
         parsed.thinking = { type: "adaptive" };
         change("thinking", undefined, parsed.thinking, "default");
       }
-      if (forcesTool && (parsed.thinking?.type === "enabled" || parsed.thinking?.type === "adaptive")) {
+      if (forcesTool && !rules.alwaysThinks && (parsed.thinking?.type === "enabled" || parsed.thinking?.type === "adaptive")) {
         change("thinking", parsed.thinking, { type: "disabled" }, "compatibility", "a forced tool choice can't be combined with thinking");
         parsed.thinking = { type: "disabled" };
       }
 
-      // Anthropic requires temperature=1 when thinking is enabled/adaptive
+      // Anthropic requires temperature=1 when thinking is enabled/adaptive,
+      // and on newer models always.
       const thinkingType = parsed.thinking?.type;
       if (
-        (thinkingType === "enabled" || thinkingType === "adaptive") &&
+        (rules.adaptiveOnly || thinkingType === "enabled" || thinkingType === "adaptive") &&
         parsed.temperature !== undefined &&
         parsed.temperature !== 1
       ) {
-        change("temperature", parsed.temperature, 1, "compatibility", "thinking requires temperature 1");
+        change("temperature", parsed.temperature, 1, "compatibility", rules.adaptiveOnly ? `${parsed.model} accepts only temperature 1` : "thinking requires temperature 1");
         parsed.temperature = 1;
       }
 
@@ -1152,8 +1162,7 @@ export async function prepareRequest(
         }
       }
       const beforeModelRules = JSON.stringify({ thinking: parsed.thinking, output_config: parsed.output_config });
-      normalizeThinkingForSonnet55(parsed);
-      normalizeThinkingForHaiku55(parsed);
+      normalizeThinkingForModel(parsed);
       const afterModelRules = JSON.stringify({ thinking: parsed.thinking, output_config: parsed.output_config });
       if (afterModelRules !== beforeModelRules) {
         change("thinking/output_config", JSON.parse(beforeModelRules), JSON.parse(afterModelRules), "compatibility", `${parsed.model} rejects the settings sent`);
@@ -1369,7 +1378,7 @@ export async function settlePoolResponse(input: SettleInput): Promise<Response> 
         });
       };
 
-      const decision = pool.classifyResponse({
+      let decision = pool.classifyResponse({
         status: response.status,
         headers,
         bodyText,
@@ -1418,6 +1427,16 @@ export async function settlePoolResponse(input: SettleInput): Promise<Response> 
           log("warn",
             `[claude-pool] ${activeLabel}: refresh after 401 failed: ${err instanceof Error ? err.message : String(err)}`,
           );
+          // The access token is refused but the login may be fine: a token
+          // endpoint that is down must not disable it, which needs a new login.
+          if (!refreshWasRejected(err)) {
+            decision = {
+              action: "ROTATE_COOLDOWN",
+              until: Date.now() + TRANSIENT_REFRESH_COOLDOWN_MS,
+              reason: "Access token rejected and its refresh failed for now",
+              source: "status",
+            };
+          }
         }
         note({ kind: "credential", reason: "rejected", account: activeLabel, outcome: freshToken && freshToken !== rejectedToken ? "new-token" : "unchanged" });
         if (freshToken && freshToken !== rejectedToken) {
@@ -1726,7 +1745,9 @@ const OpenCodeClaudeBridge = async ({ client }: { client: PluginClient }) => {
             } else if (await account.seedFromCli(undefined)) {
               auth = await getAuth();
             }
-          } catch {}
+          } catch (err) {
+            log("warn", `[opencode-claude-bridge] could not connect the Claude login: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
 
         if (auth.type !== "oauth") {
@@ -1745,7 +1766,15 @@ const OpenCodeClaudeBridge = async ({ client }: { client: PluginClient }) => {
           // provider init, and let the fetch wrapper supply the real bearer token.
           async fetch(input: string | URL | Request, init?: RequestInit) {
             const auth = await getAuth();
-            if (auth.type !== "oauth") return fetch(input, init);
+            if (auth.type !== "oauth") {
+              // Switched to an API key since the loader ran: the SDK still
+              // sends the placeholder it was started with.
+              const key = storedApiKey(auth);
+              const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+              if (!key || headers.get("x-api-key") !== OAUTH_PLACEHOLDER) return fetch(input, init);
+              headers.set("x-api-key", key);
+              return fetch(input, { ...init, headers });
+            }
             const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
             if (!isTrustedDestination(target)) return untrustedDestinationResponse(target);
             const startedAt = Date.now();
@@ -1931,7 +1960,7 @@ const OpenCodeClaudeBridge = async ({ client }: { client: PluginClient }) => {
             const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
             const streamDeps = {
               inboundToolNameMap,
-              translateToolArgs: (json: string, name: string) => inboundToolNameMap[name]
+              translateToolArgs: (json: string, name: string) => ownEntry(inboundToolNameMap, name)
                 ? translateToolArgsJsonString(json, name, declaredToolFields[name]) : json,
               debug: (msg: string) => log("debug", `[opencode-claude-bridge] stream: ${msg}`),
             };

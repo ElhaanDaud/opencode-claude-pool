@@ -36,7 +36,7 @@ missing, tell the user to install OpenCode (https://opencode.ai) and stop.
 ## 2. Detect the OpenCode version
 
 Take the first `X.Y.Z` in the `opencode --version` output (V1 prints `1.18.30`,
-V2 prints `opencode v2.1.2`). Its major number picks the build:
+V2 prints `opencode v2.6.7`). Its major number picks the build:
 
 | Major | Branch | Plugin config key | Entry to register |
 | --- | --- | --- | --- |

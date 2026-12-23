@@ -7,13 +7,11 @@
  * replaced by Claude's wire-captured definition on the way out, and the model's
  * Claude-shaped tool calls are translated back into input V2's tool accepts.
  * Every other tool (`patch`, `execute`, MCP/custom) keeps its own definition.
+ * So does `subagent`: Claude's Agent has no field for the session to continue
+ * or for V2's model ids, and names agents V2 doesn't have.
  */
 
-import {
-  AGENT_TYPE_CLAUDE_TO_OPENCODE,
-  AGENT_TYPE_OPENCODE_TO_CLAUDE,
-  getClaudeTools,
-} from "../claude-tools.js";
+import { getClaudeTools } from "../claude-tools.js";
 import type { ToolDefinition } from "../claude-tools.js";
 import { log } from "../notices.js";
 import { limitCacheBreakpoints } from "../request-policy.js";
@@ -65,14 +63,6 @@ function simple(v2: string, claude: string, names: Record<string, string>): Mapp
   };
 }
 
-// V2 only lets `explore` and `general` run as subagents ("Agent plan cannot run as a subagent"),
-// so Claude's Plan and statusline-setup land on the closest runnable one.
-const CLAUDE_AGENT_TO_V2: Record<string, string> = {
-  ...AGENT_TYPE_CLAUDE_TO_OPENCODE,
-  Plan: "explore",
-  "statusline-setup": "general",
-};
-
 const FETCH_PROMPTS: Record<string, string> = {
   text: "Fetch this URL and return the content as plain text.",
   html: "Fetch this URL and return the raw HTML.",
@@ -99,31 +89,6 @@ function questionList(value: unknown): unknown {
 }
 
 const MAPPINGS: readonly Mapping[] = [
-  {
-    v2: "subagent",
-    claude: "Agent",
-    produces: ["agent", "description", "prompt", "background"],
-    toV2(input) {
-      const out = rename(input, {
-        description: "description",
-        prompt: "prompt",
-        run_in_background: "background",
-      });
-      const type = typeof input.subagent_type === "string" ? input.subagent_type : "general-purpose";
-      // `model` is dropped: Claude's enum (sonnet/opus/haiku) is not a V2 "provider/model" id.
-      return { agent: CLAUDE_AGENT_TO_V2[type] ?? type, ...out };
-    },
-    toClaude(input) {
-      const out = rename(input, {
-        description: "description",
-        prompt: "prompt",
-        background: "run_in_background",
-      });
-      const agent = typeof input.agent === "string" ? input.agent : undefined;
-      if (agent === undefined) return out;
-      return { ...out, subagent_type: AGENT_TYPE_OPENCODE_TO_CLAUDE[agent] ?? agent };
-    },
-  },
   {
     v2: "shell",
     claude: "Bash",
@@ -360,7 +325,7 @@ export async function wrapV2Response(response: Response, inboundToolNameMap: Rec
   const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
   // Only translate calls to tools that were swapped in this request.
   const translateToolArgs = (json: string, claudeName: string): string =>
-    claudeName in inboundToolNameMap ? translateStreamedArgs(json, claudeName) : json;
+    Object.hasOwn(inboundToolNameMap, claudeName) ? translateStreamedArgs(json, claudeName) : json;
   const deps = {
     inboundToolNameMap,
     translateToolArgs,

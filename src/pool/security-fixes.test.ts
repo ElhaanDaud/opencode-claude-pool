@@ -145,11 +145,11 @@ describe("audit H1: stale lock reclaim requires a dead holder", () => {
   });
 
   /** A live process that is not the lock's holder, as a reused pid would be. */
-  function otherProcess(t: TestContext): { pid: number; startedAt: string } {
+  function otherProcess(t: TestContext): { pid: number; startedUtc: string } {
     const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
     t.after(() => child.kill());
-    const startedAt = execFileSync("ps", ["-o", "lstart=", "-p", String(child.pid)], { encoding: "utf8" }).trim();
-    return { pid: child.pid!, startedAt };
+    const startedUtc = execFileSync("ps", ["-o", "lstart=", "-p", String(child.pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" } }).trim();
+    return { pid: child.pid!, startedUtc };
   }
 
   function writeLock(statePath: string, payload: Record<string, unknown>): void {
@@ -159,7 +159,7 @@ describe("audit H1: stale lock reclaim requires a dead holder", () => {
 
   it("reclaims an aged lock whose pid now belongs to a process that started at another time", async (t) => {
     const statePath = tempPath(t);
-    writeLock(statePath, { pid: otherProcess(t).pid, nonce: "reused-pid", startedAt: "Thu Jan  1 00:00:00 1970" });
+    writeLock(statePath, { pid: otherProcess(t).pid, nonce: "reused-pid", startedUtc: "Thu Jan  1 00:00:00 1970" });
     let now = 10_000_000;
     const store = createRotationStateStore({ path: statePath, clock: () => (now += 5), staleLockMs: 1_000, lockPollMs: 1, lockTimeoutMs: 40 });
 
@@ -172,11 +172,41 @@ describe("audit H1: stale lock reclaim requires a dead holder", () => {
   it("does not reclaim an aged lock whose holder still runs with the start time it recorded", async (t) => {
     const statePath = tempPath(t);
     const holder = otherProcess(t);
-    writeLock(statePath, { pid: holder.pid, nonce: "live-holder", startedAt: holder.startedAt });
+    writeLock(statePath, { pid: holder.pid, nonce: "live-holder", startedUtc: holder.startedUtc });
     let now = 10_000_000;
     const store = createRotationStateStore({ path: statePath, clock: () => (now += 5), staleLockMs: 1_000, lockPollMs: 1, lockTimeoutMs: 40 });
 
     await assert.rejects(store.withLock(() => undefined), /timed out/);
+    assert.equal(JSON.parse(fs.readFileSync(`${statePath}.lock`, "utf8")).nonce, "live-holder");
+  });
+
+  it("keeps a live holder's lock when its recorded start time can't be parsed", async (t) => {
+    const statePath = tempPath(t);
+    writeLock(statePath, { pid: otherProcess(t).pid, nonce: "live-holder", startedUtc: "mer. 23 déc. 10:18:20 2026" });
+    let now = 10_000_000;
+    const store = createRotationStateStore({ path: statePath, clock: () => (now += 5), staleLockMs: 1_000, lockPollMs: 1, lockTimeoutMs: 40 });
+
+    await assert.rejects(store.withLock(() => undefined), /timed out/);
+  });
+
+  it("keeps a live holder's lock when this process has another time zone and language", async (t) => {
+    const statePath = tempPath(t);
+    const store = createRotationStateStore({ path: statePath });
+    let written = "";
+    await store.withLock(() => { written = fs.readFileSync(`${statePath}.lock`, "utf8"); });
+    // This process is the holder: only the environment it is judged from differs.
+    writeLock(statePath, { ...JSON.parse(written), acquiredAt: 0, nonce: "live-holder" });
+    const { TZ, LC_ALL } = process.env;
+    t.after(() => {
+      if (TZ === undefined) delete process.env.TZ; else process.env.TZ = TZ;
+      if (LC_ALL === undefined) delete process.env.LC_ALL; else process.env.LC_ALL = LC_ALL;
+    });
+    process.env.TZ = "Pacific/Kiritimati";
+    process.env.LC_ALL = "fr_FR.UTF-8";
+    let now = 10_000_000;
+    const waiter = createRotationStateStore({ path: statePath, clock: () => (now += 5), staleLockMs: 1_000, lockPollMs: 1, lockTimeoutMs: 40 });
+
+    await assert.rejects(waiter.withLock(() => undefined), /timed out/);
     assert.equal(JSON.parse(fs.readFileSync(`${statePath}.lock`, "utf8")).nonce, "live-holder");
   });
 

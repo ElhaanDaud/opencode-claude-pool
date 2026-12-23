@@ -602,7 +602,7 @@ describe("request body rewrite", () => {
   describe("tool_choice", () => {
     const schema = { type: "object", properties: {} };
     const withTools = {
-      model: "claude-opus-5-5",
+      model: "claude-opus-4-6",
       messages: plain.messages,
       tools: [
         { name: "bash", description: "run", input_schema: schema },
@@ -631,7 +631,20 @@ describe("request body rewrite", () => {
       assert.equal(sent[0]!.temperature, 0);
     });
 
-    it("drops a forced tool for Sonnet 5.5, which can't turn thinking off", async () => {
+    it("drops a forced tool for the other models that reject one, and keeps it on Fable 5 with its thinking", async () => {
+      const forced = { ...withTools, tool_choice: { type: "any" }, thinking: { type: "adaptive" }, temperature: 0.2 };
+      for (const model of ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-1", "claude-fable-5-2"]) {
+        const { sent } = await send([OK], { ...forced, model });
+        assert.equal(sent[0]!.tool_choice, undefined, model);
+        assert.deepEqual(sent[0]!.thinking, { type: "adaptive" }, model);
+        assert.equal(sent[0]!.temperature, 1, model);
+      }
+      const { sent } = await send([OK], { ...forced, model: "claude-fable-5" });
+      assert.deepEqual(sent[0]!.tool_choice, { type: "any" });
+      assert.deepEqual(sent[0]!.thinking, { type: "adaptive" });
+    });
+
+    it("drops a forced tool for Sonnet 5.5, which doesn't support one", async () => {
       const sonnet = { ...withTools, model: "claude-sonnet-5-5" };
       for (const extra of [
         { tool_choice: { type: "tool", name: "bash" } },

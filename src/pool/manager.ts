@@ -121,6 +121,12 @@ export function isCredentialRejected(detail: string): boolean {
   return /^Token refresh failed \((?:400|401|403)\)/i.test(detail.trim());
 }
 
+/** Whether a failed refresh means the login itself is dead, rather than something that may pass. */
+export function refreshWasRejected(err: unknown): boolean {
+  if (err instanceof JournalQuarantineError || err instanceof LockTimeoutError) return false;
+  return isCredentialRejected(err instanceof Error ? err.message : String(err));
+}
+
 export function defaultJournalPath(): string {
   return path.join(
     os.homedir(),
@@ -239,16 +245,17 @@ export function createRotationManager(opts: ManagerOptions) {
   }
 
   /** Move a journal out of the replay path. Rename, never delete: it may hold the only live token. */
-  function setAsideJournal(label: string, reason: string): void {
+  function setAsideJournal(label: string | null, reason: string): void {
+    const whose = label === null ? "an unknown account" : `"${label}"`;
     const aside = `${journalPath}.${randomUUID()}.stale`;
     try {
       fs.renameSync(journalPath, aside);
-      log("warn", `[claude-pool] set aside refresh journal for "${label}" (${reason}): ${aside}`);
+      log("warn", `[claude-pool] set aside refresh journal for ${whose} (${reason}): ${aside}`);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      const detail = `[claude-pool] failed to set aside refresh journal for "${label}": ${reason}`;
+      const detail = `[claude-pool] failed to set aside refresh journal for ${whose}: ${reason}`;
       if (once(`journal-stuck:${label}`)) {
-        notify("error", `Pool account "${label}" isn't being refreshed: its refresh journal can't be moved aside (${reason}). See ${path.dirname(journalPath)}.`, { detail });
+        notify("error", `${label === null ? "Pool accounts aren't being refreshed: a damaged" : `Pool account "${label}" isn't being refreshed: its`} refresh journal can't be moved aside (${reason}). See ${path.dirname(journalPath)}.`, { detail });
       } else {
         log("error", detail);
       }
@@ -292,7 +299,12 @@ export function createRotationManager(opts: ManagerOptions) {
   // Caller must hold the lock, or another process can spend the dead keychain token.
   async function commitPendingJournalLocked(): Promise<JournalEntry | null> {
     const entry = readJournal();
-    if (!entry) return null;
+    if (!entry) {
+      // Unreadable, not absent: the next refresh would write over what may be
+      // some account's only live token.
+      if (fs.existsSync(journalPath)) setAsideJournal(null, "unreadable");
+      return null;
+    }
     // Replay only onto the token the refresh started from. Otherwise a removed
     // account makes every refresh throw, and a re-enrolled one gets old tokens.
     const current = await accounts.getAccount(entry.label);
@@ -361,8 +373,11 @@ export function createRotationManager(opts: ManagerOptions) {
    * stored one, however fresh it looks: Anthropic has already refused it.
    */
   async function refreshLabel(label: string, rejectedAccess?: string): Promise<PoolOAuthTokens> {
-    const existing = inFlight.get(label);
-    if (existing) return existing;
+    for (let existing = inFlight.get(label); existing; existing = inFlight.get(label)) {
+      const joined = await existing;
+      // One started without knowing of the rejection may hand back that very token.
+      if (joined.access !== rejectedAccess) return joined;
+    }
 
     const task = (async (): Promise<PoolOAuthTokens> => {
       return state.withLock(async () => {
@@ -494,7 +509,7 @@ export function createRotationManager(opts: ManagerOptions) {
           // blip or a 5xx from the token endpoint must cool the account down
           // instead, or one transient outage disables every account in turn and
           // wedges the pool with no automatic recovery.
-          if (!(err instanceof JournalQuarantineError) && isCredentialRejected(detail)) {
+          if (refreshWasRejected(err)) {
             await disable(label, `refresh rejected: ${detail}`);
           } else {
             await state.markCooldown(

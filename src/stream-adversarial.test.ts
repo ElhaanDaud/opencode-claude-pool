@@ -176,3 +176,23 @@ it("takes linear time over a large frame that arrives in small chunks", () => {
   assert.equal(p.feedChunk(ev("ping", {}) + "\r\n"), ev("ping", {}));
   assert.equal(p.flush(), "\n");
 });
+
+it("translates a JSON message whose tool call has no input, or an inherited name", () => {
+  const message = (block: object) => JSON.stringify({ type: "message", content: [{ type: "tool_use", id: "t", ...block }] });
+  assert.equal(JSON.parse(translateJsonMessage(message({ name: "Bash" }), deps)).content[0].name, "bash");
+  for (const name of ["constructor", "toString", "__proto__"]) {
+    const input = message({ name, input: {} });
+    assert.deepEqual(JSON.parse(translateJsonMessage(input, deps)), JSON.parse(input));
+    const block = { index: 1, content_block: { type: "tool_use", id: "t", name, input: {} } };
+    const out = createSseProcessor(deps).feedChunk(ev("content_block_start", block));
+    assert.equal(JSON.parse(out.split("data: ")[1]!).content_block.name, name);
+  }
+});
+
+it("keeps a translator failure's text and an odd tool name out of the log", () => {
+  const logs: string[] = [];
+  const p = createSseProcessor({ inboundToolNameMap: {}, translateToolArgs: () => { throw new Error("secret"); }, debug: (s) => logs.push(s) });
+  p.feedChunk(ev("content_block_start", { index: 1, content_block: { type: "tool_use", name: "odd\nname" } }) + delta(1, "{}") + stop(1));
+  assert.equal(logs.length, 1);
+  assert.doesNotMatch(logs[0]!, /secret|\n/);
+});

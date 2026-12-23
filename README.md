@@ -99,13 +99,14 @@ wrapper there: V2 migrates it and fails to load it.
 
 **3. Restart OpenCode and check** that a prompt works:
 `opencode run -m anthropic/claude-haiku-4-5-20251001 "Reply with exactly: OK"`.
-On 2.1, `opencode plugin list` doesn't list directory plugins; `opencode run
+`opencode plugin list` doesn't list directory plugins; `opencode run
 --standalone --print-logs ...` shows a `loading plugin` line for
 `dist/opencode2/server.js`.
 
 **Credentials on V2**, in order: the pool; the "Claude Pro / Max (OAuth)" login
 (`opencode auth login anthropic --method claude-pro-max`, a browser sign-in
-that V2 stores and refreshes); then the Claude CLI login, read-only and never
+that V2 stores and refreshes; if a first start says the method isn't found, run
+it again: V2 stops waiting for plugins after about 5 seconds); then the Claude CLI login, read-only and never
 refreshed. The V2 login is its own token chain, so refreshing it never logs
 Claude Code out. V2 also imports OpenCode 1's login on first start; the bridge
 never uses that copy, since nothing in V2 refreshes it and its refresh token is
@@ -123,7 +124,7 @@ thinking fields), pool rotation and Claude Code's tool definitions all work as
 on V1, through V2's `http.request` and `http.response` hooks. What differs:
 
 - Tools without a faithful Claude Code counterpart keep V2's own definition
-  (`patch`, `execute`, MCP tools). Claude arguments V2 has no field for are
+  (`subagent`, `patch`, `execute`, MCP tools). Claude arguments V2 has no field for are
   dropped, e.g. Grep's `output_mode` and context lines, WebFetch's `prompt`.
 - Pool toasts come from a separate TUI entry that watches the rotation state
   file, so a TUI attached to a remote server doesn't show them.
@@ -220,12 +221,14 @@ A conversation that ends on an assistant message gets a user turn of `Continue.`
 
 The bridge ships a fallback catalog, used only for model IDs that OpenCode's own list is missing: Fable 5.1, Opus 5.5 / 4.6 / 4.5, Sonnet 5.5 / 5 / 4.6 / 4.5, Haiku 5.5 / 4.5. It also normalizes `thinking` for models that reject some modes:
 
-- **Sonnet 5.5** rejects both `{type:"enabled", budget_tokens}` and `{type:"disabled"}`. `enabled` is rewritten to `adaptive`.
-- **Haiku 5.5** rejects `{type:"enabled"}`, which is rewritten to `adaptive`.
-- `temperature` is forced to `1` whenever thinking is enabled or adaptive, which the API requires.
-- A forced `tool_choice` (`any`, or a named `tool`) can't be combined with thinking, so the forced tool wins: no thinking is injected, and the caller's `enabled` or `adaptive` thinking becomes `disabled`. A named tool is renamed to its Claude Code name. Sonnet 5.5 can't turn thinking off, so it drops a forced `tool_choice` instead and keeps thinking; `auto` and `none` still pass through. The log says so once per model, since the model may then answer without calling the tool.
+- **Opus 4.7 and every later model** reject `{type:"enabled", budget_tokens}`, which is rewritten to `adaptive`, and any `temperature` but `1`, which is set to `1`.
+- **Opus and Sonnet 5.5 and later, and every Fable and Mythos 5.x**, also reject `{type:"disabled"}`. It becomes `adaptive`, or on Sonnet 5.5 `between_tools`, its lowest setting.
+- **Opus 5 and Haiku 5.5** accept `disabled` only at `high` effort or below, so a higher effort is lowered to `high`, as it is for Sonnet 5.5's `between_tools`.
+- **Opus 4.5 and older** reject `adaptive`, so they get no default thinking.
+- On older models `temperature` is forced to `1` whenever thinking is enabled or adaptive, which the API requires.
+- A forced `tool_choice` (`any`, or a named `tool`) can't be combined with thinking, so the forced tool wins: no thinking is injected, and the caller's `enabled` or `adaptive` thinking becomes `disabled`. A named tool is renamed to its Claude Code name. Opus and Sonnet 5.5 and later, and Fable and Mythos 5.1 and later, don't support forced tools at all, so there the forced `tool_choice` is dropped instead and thinking kept; Fable 5 and Mythos 5 keep both; `auto` and `none` still pass through. The log says so once per model, since the model may then answer without calling the tool.
 
-Defaults apply only where the caller chose nothing: adaptive `thinking` on models that support it, `output_config.effort` of `medium` (`ANTHROPIC_DEFAULT_EFFORT`), and a `context_management` edit that clears old thinking, added only when thinking is on. A caller that set a temperature other than 1 keeps it and gets no default thinking, except on Sonnet 5.5, which always thinks. Every setting the bridge sets or changes is recorded with its reason (`default` or `compatibility`) in the [request trace](#request-trace).
+Defaults apply only where the caller chose nothing: adaptive `thinking` on models that support it, `output_config.effort` of `medium` (`ANTHROPIC_DEFAULT_EFFORT`), and a `context_management` edit that clears old thinking, added only when thinking is on. A caller that set a temperature other than 1 keeps it and gets no default thinking, on the older models that accept one. Every setting the bridge sets or changes is recorded with its reason (`default` or `compatibility`) in the [request trace](#request-trace).
 
 ### Dynamic fingerprint computation
 
@@ -339,11 +342,11 @@ Every failed response is classified before the response body is read:
 | Signal | Action |
 | --- | --- |
 | `429` with a reset of 60s or less | Back off, retry the **same** account (up to 3 attempts within the wait budget below, then rotate) |
-| `429` with a longer reset, or `anthropic-ratelimit-unified-status` not `allowed` | Cool the account down until its reset, switch accounts |
+| `429` with a longer reset, or `anthropic-ratelimit-unified-status` neither `allowed` nor `allowed_warning` | Cool the account down until its reset, switch accounts |
 | `429` with no determinable reset | Cool down for 1 hour, switch |
 | `403` Anthropic JSON error whose message says suspended / disabled / banned / deactivated / revoked | Disable the account, switch |
 | Other `403`, including non-JSON block pages | Cool down for 1 hour, switch |
-| `401` | Credential rejected even after refresh — disable, switch |
+| `401` | Refresh the token and resend once; if still rejected, disable, switch. If the refresh failed for a passing reason (network, 5xx, busy lock), cool down for 60 seconds instead, switch |
 | `5xx` | Retry the same account with exponential backoff (1s, 2s, 4s), then pass through |
 | Every account cooling | Fail fast as `429`, naming the cooling accounts soonest first with each one's wait (up to four, then a count) |
 
@@ -442,6 +445,7 @@ These are deliberate choices, not guarantees:
 - **A lost token response can't be recovered.** If the network drops after Anthropic has rotated a refresh token but before its reply arrives, the old token is spent and the new one never reached this machine. Journals cover everything after the reply arrives, not that gap; that login needs a new sign-in.
 - **A save the journal couldn't cover** — the journal write itself fails — still saves the tokens, logging the failure, since skipping the save would drop the only valid ones. If that save fails too, the next request saves them once storage works. Until then another OpenCode process finds only the spent token, and if it refreshes it Anthropic refuses it once; it doesn't send it again, and the login is saved properly at this process's next request. A journal that can't be moved aside stops further refreshes of that login rather than overwrite it.
 - **A journal that can't be read** (damaged, or not a file) also stops refreshes of OpenCode's own login, with a message naming it: it may hold the login's only valid token, and refreshing without it would resend a spent one. Repair it or move it aside.
+- **A pool journal that can't be read** is moved aside (`.stale`) and refreshes carry on, since it doesn't say whose tokens it held. If they were an account's only live ones, its next refresh is refused and it is disabled until you log in again.
 - **The record of which login is OpenCode's own** is written after every refresh. If that write fails, the journal is kept in its place until it succeeds, so the login is still refreshed as OpenCode's own and never replaced by Claude Code's. If neither can be written, only the running process knows: after a restart the login is taken for a Claude Code copy, and Claude Code's login replaces it if there is one.
 - **Writes are read-compare-write, not atomic swaps.** Every writer in this package takes the rotation lock, and a refresh re-reads the stored login before saving: one replaced meanwhile (another `opencode auth login`, a hand edit) is kept and the refresh's tokens are set aside in a `.stale` file, written from the tokens themselves if their journal couldn't be. The request goes out with the new login instead, or, if that one has expired, gets a 503 that OpenCode retries with it; never with the login it replaced. A writer that doesn't take the lock can still land in the instant between that check and the save.
 - **The lock is a local-machine lock.** On one host a stale lock is reclaimed only once its holder's process is gone: its pid no longer runs, or now runs a process that started at another time, since pids are reused, after a reboot most of all. A stale lock that can't be reclaimed (a permissions or disk error) is reported as that error, not waited out as if another process held it. On a shared or network filesystem a holder on another host can't be checked, so its lock is reclaimed by age (3 minutes); don't share the pool's directory between machines that refresh at the same time. The lock does not coordinate an unmodified Claude Code, which is why its login is never refreshed here.
@@ -467,7 +471,7 @@ The trace shows what was sent, not how well the model did. Comparing quality bet
 
 ## Requirements
 
-- [OpenCode](https://opencode.ai) v1.2+, or v2 (tested on 2.1.0 and 2.1.2; see [OpenCode 2](#opencode-2-manual))
+- [OpenCode](https://opencode.ai) v1.2+, or v2 (tested on 2.2.0, 2.4.6 and 2.6.7; see [OpenCode 2](#opencode-2-manual))
 - For OAuth: [Claude CLI](https://docs.anthropic.com/en/docs/claude-code) installed and logged in (`claude login`)
 - macOS (Keychain) or Linux (`~/.claude/.credentials.json` fallback)
 - For API key: just configure a `provider` with `apiKey` in your OpenCode config as usual
@@ -512,15 +516,16 @@ Most users won't need to change these. The bridge detects the installed Claude C
 `npm test` builds into `build/test` (never into the package's `dist/`) and
 reports its results by kind of evidence, with what it leaves out:
 
-| Class | What it is | How to run | Last run (13 Nov 2026) |
+| Class | What it is | How to run | Last run (23 Dec 2026; native and Bun: 13 Nov 2026) |
 |---|---|---|---|
-| fixture | in-process unit tests on fixed inputs | `npm test` | 326/326 |
-| injected-boundary | fake servers, stubbed `security`, fault injection at one boundary | `npm test` | 317/317 |
-| process | real child processes racing on real lock, journal and store files, and `verify:build` in a scratch checkout | `npm test` | 95/95 |
+| fixture | in-process unit tests on fixed inputs | `npm test` | 328/328 |
+| injected-boundary | fake servers, stubbed `security`, fault injection at one boundary | `npm test` | 325/325 |
+| process | real child processes racing on real lock, journal and store files, and `verify:build` in a scratch checkout | `npm test` | 96/96 |
 | native | the pool's macOS Keychain backend against a temporary keychain it creates and deletes | `npm run test:native` | 2/2 |
-| real host | OpenCode 1.18.30 + OhMyOpenCode 4.19.4 against a fake API, API key vs OAuth: skills, commands, grep, bash, read, MCP, category/subagent/background/continuation tasks, invalid input | `node scripts/qa-opencode1.mjs` | 36/36 |
-| real host, OpenCode 2 | the V2 entry under a real OpenCode 2 | `node scripts/qa-opencode2.mjs --bin …` | **not run**: no OpenCode 2.x build was available from npm |
-| other platforms | Linux; Windows | — | **not run**: no Docker daemon here; no Windows host |
+| real host | OpenCode 1.19.6 + OhMyOpenCode 4.19.4 against a fake API, API key vs OAuth: skills, commands, grep, bash, read, MCP, category/subagent/background/continuation tasks, invalid input | `node scripts/qa-opencode1.mjs` | 36/36 |
+| real host, OpenCode 2 | the V2 entry under the real OpenCode 2 release binary against a fake API: request rewrite, each file, search, shell, fetch and skill tool, starting and continuing a subagent, browser sign-in and refresh, API key, expired CLI login, 401 refresh, rotation, exhausted pool | `node scripts/qa-opencode2.mjs --bin …` | 2.6.7: 13/13 on macOS and Linux; 2.2.0: 13/13 on macOS |
+| Linux, Node versions | `npm test` in Debian 12 containers (arm64) with Node 20 and 24, and on macOS with Node 20; both real-host harnesses in the Node 20 container | the commands above | all pass |
+| Windows | — | — | **not run**: no Windows host |
 | Bun | the stream translator under standalone Bun 1.4.4 | (ad hoc driver) | 5/5, and the stream tests 8/8 under `bun test` |
 | live provider | real Anthropic requests with your logins | the `--live` tools below | not part of any test run |
 | quality | whether the model does better or worse through the bridge | — | **none exist**: nothing here measures model quality |

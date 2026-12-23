@@ -30,8 +30,6 @@ const CLEAR = `${ESC}2J${ESC}H`;
 const HOME = `${ESC}H`;
 /** Erase from cursor to end of line — prevents ghosts from longer prior frames. */
 const EOL = `${ESC}K`;
-/** Erase from cursor to end of screen, for when the frame shrinks. */
-const EOS = `${ESC}J`;
 
 /**
  * Styling is resolved once, honouring NO_COLOR and dumb terminals. Emitting
@@ -161,11 +159,6 @@ function pad(text: string, width: number): string {
  * showed up as a duplicated footer and stale text bleeding through. Trailing
  * space is cleared by the per-line erase instead.
  */
-/** Visible length, ignoring escape sequences. */
-function stripAnsi(text: string): string {
-  return text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
-}
-
 /**
  * Clip every line of a rendered frame to `width` VISIBLE characters, leaving
  * escape sequences intact so colours and the per-line erase still apply.
@@ -272,7 +265,6 @@ export function createPoolTui(deps: TuiDeps) {
   const usageRequests = new Map<string, number>();
   let pendingEscape = "";
   let scroll = 0;
-  let lastFrameLines = 0;
   let needsFullClear = true;
 
   /** Terminal geometry, with sane fallbacks for pipes and odd hosts. */
@@ -320,12 +312,6 @@ export function createPoolTui(deps: TuiDeps) {
     const disabled = accounts.filter((a) => a.status === "disabled").length;
 
     const out: string[] = [needsFullClear ? CLEAR : HOME];
-    let lines = 0;
-    /** Push one frame line, erasing any leftover tail from a previous frame. */
-    const line = (text: string): void => {
-      out.push(`${text}${EOL}${EOL}\n`);
-      lines += 1;
-    };
     out.push(
       `${BOLD}${CYAN} claude-pool ${RESET}${DIM} ${accounts.length} enrolled · ${RESET}` +
         `${GREEN}${ready} ready${RESET}${DIM} · ${RESET}${YELLOW}${cooling} cooling${RESET}` +
@@ -456,7 +442,6 @@ export function createPoolTui(deps: TuiDeps) {
         )}${RESET}${EOL}\n`,
       );
     }
-    const { rows: frameRows } = dims();
     if (accounts.length > capacity) {
       const shown = `${scroll + 1}-${Math.min(scroll + capacity, accounts.length)}`;
       out.push(
@@ -469,7 +454,6 @@ export function createPoolTui(deps: TuiDeps) {
       return render(Math.max(0, capacity - overflow));
     }
     needsFullClear = false;
-    lastFrameLines = Math.max(lines, frameRows);
 
     // Single choke point: guarantee no emitted line reaches the terminal width.
     // A line of exactly `cols` characters wraps, so the frame drifts and stale

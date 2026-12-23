@@ -140,28 +140,14 @@ export const PARAM_CAMEL_TO_SNAKE: Record<string, Record<string, string>> = {
 };
 
 /**
- * Single source of truth for Claude ↔ OpenCode subagent_type mappings.
- *
- * Inbound (Claude → OpenCode) and outbound (OpenCode → Claude) are kept
- * explicit rather than derived because they're not perfect inverses:
- * both OpenCode "build" and "general" map to Claude "general-purpose".
- *
- * On OpenCode 1 the model is shown the active task tool's own agent list, so
- * inbound only catches a Claude Code name used from habit and history is left
- * alone. The outbound map serves OpenCode 2, which still sends Claude's Agent.
+ * The model is shown the active task tool's own agent list, so this only
+ * catches a Claude Code name used from habit; history is left alone.
  */
 export const AGENT_TYPE_CLAUDE_TO_OPENCODE: Record<string, string> = {
   "general-purpose": "general",
   "statusline-setup": "build",
   "Explore": "explore",
   "Plan": "plan",
-};
-
-export const AGENT_TYPE_OPENCODE_TO_CLAUDE: Record<string, string> = {
-  build: "general-purpose",
-  general: "general-purpose",
-  explore: "Explore",
-  plan: "Plan",
 };
 
 /**

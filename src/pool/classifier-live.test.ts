@@ -83,6 +83,17 @@ describe("live header calibration: account-level status outranks retry-after", (
     assert.equal(decision.source, "retry-after");
   });
 
+  it("treats allowed_warning as allowed: the account is near its limit, not out", () => {
+    const decision = classify({
+      status: 429,
+      headers: { ...LIVE_ALLOWED_HEADERS, "anthropic-ratelimit-unified-status": "allowed_warning", "retry-after": "5" },
+      now: NOW,
+      attempt: 0,
+    });
+
+    assert.equal(decision.action, "RETRY_SAME");
+  });
+
   it("still honours a short retry-after while the window is allowed", () => {
     const decision = classify({
       status: 429,

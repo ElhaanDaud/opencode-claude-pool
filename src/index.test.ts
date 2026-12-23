@@ -14,7 +14,6 @@ import {
   translateToolArgsJsonString,
   translateArgsOpencodeToClaude,
   AGENT_TYPE_CLAUDE_TO_OPENCODE,
-  AGENT_TYPE_OPENCODE_TO_CLAUDE,
   shouldUseClaudeToolSchemas,
 } from "./claude-tools.js";
 import { extractOAuthErrorDetail } from "./oauth.js";
@@ -24,8 +23,7 @@ import {
   deriveModelDisplayName,
   failureSignature,
   getClaudeToolsForActiveOpenCodeTools,
-  normalizeThinkingForHaiku55,
-  normalizeThinkingForSonnet55,
+  normalizeThinkingForModel,
   getInboundToolNameMapForActiveOpenCodeTools,
   mapOutboundToolName,
   rewriteSystemBlocksForModel,
@@ -82,9 +80,11 @@ describe("thinking injection", () => {
     assert.deepEqual(out.thinking, { type: "adaptive" });
   });
 
-  it("injects adaptive thinking for claude-opus-4-5", () => {
-    const out = transformBody(JSON.stringify({ model: "claude-opus-4-5", messages: [] }));
-    assert.deepEqual(out.thinking, { type: "adaptive" });
+  it("does NOT inject thinking for Opus 4.5 and older, which reject adaptive", () => {
+    for (const model of ["claude-opus-4-5", "claude-opus-4-5-20251101", "claude-opus-4-1", "claude-opus-4-20250514"]) {
+      const out = transformBody(JSON.stringify({ model, messages: [] }));
+      assert.equal(out.thinking, undefined, model);
+    }
   });
 
   it("injects adaptive thinking for claude-opus-4-6", () => {
@@ -109,7 +109,7 @@ describe("thinking injection", () => {
 
 describe("Sonnet 5.5 thinking normalization", () => {
   const run = (body: Record<string, unknown>) => {
-    normalizeThinkingForSonnet55(body);
+    normalizeThinkingForModel(body);
     return body;
   };
 
@@ -156,7 +156,7 @@ describe("Sonnet 5.5 thinking normalization", () => {
 
 describe("Haiku 5.5 thinking normalization", () => {
   const run = (body: Record<string, unknown>) => {
-    normalizeThinkingForHaiku55(body);
+    normalizeThinkingForModel(body);
     return body;
   };
 
@@ -196,6 +196,34 @@ describe("Haiku 5.5 thinking normalization", () => {
   it("does not touch Haiku 4.5", () => {
     const out = run({ model: "claude-haiku-4-5-20251001", thinking: { type: "enabled", budget_tokens: 1024 } });
     assert.deepEqual(out.thinking, { type: "enabled", budget_tokens: 1024 });
+  });
+});
+
+describe("thinking normalization on other models", () => {
+  const run = (model: string, type: string, effort = "medium") => {
+    const body: Record<string, unknown> = { model, thinking: { type, ...(type === "enabled" ? { budget_tokens: 2048 } : {}) }, output_config: { effort } };
+    normalizeThinkingForModel(body);
+    return body;
+  };
+
+  it("rewrites enabled to adaptive on every model that rejects it", () => {
+    for (const model of ["claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5-20260101", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-1"]) {
+      assert.deepEqual(run(model, "enabled").thinking, { type: "adaptive" }, model);
+    }
+    for (const model of ["claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-5"]) {
+      assert.deepEqual(run(model, "enabled").thinking, { type: "enabled", budget_tokens: 2048 }, model);
+    }
+  });
+
+  it("rewrites disabled to adaptive where thinking can't be turned off", () => {
+    for (const model of ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5", "claude-fable-5-2"]) {
+      assert.deepEqual(run(model, "disabled", "max"), { model, thinking: { type: "adaptive" }, output_config: { effort: "max" } });
+    }
+  });
+
+  it("keeps disabled on Opus 5, clamping the effort it rejects with it", () => {
+    assert.deepEqual(run("claude-opus-5", "disabled", "xhigh"), { model: "claude-opus-5", thinking: { type: "disabled" }, output_config: { effort: "high" } });
+    assert.deepEqual(run("claude-sonnet-5", "disabled", "xhigh").output_config, { effort: "xhigh" });
   });
 });
 
@@ -1203,13 +1231,6 @@ describe("Agent type maps", () => {
     assert.equal(AGENT_TYPE_CLAUDE_TO_OPENCODE["Plan"], "plan");
     assert.equal(AGENT_TYPE_CLAUDE_TO_OPENCODE["statusline-setup"], "build");
   });
-
-  it("OPENCODE_TO_CLAUDE covers OpenCode's built-in agents", () => {
-    assert.equal(AGENT_TYPE_OPENCODE_TO_CLAUDE["general"], "general-purpose");
-    assert.equal(AGENT_TYPE_OPENCODE_TO_CLAUDE["build"], "general-purpose");
-    assert.equal(AGENT_TYPE_OPENCODE_TO_CLAUDE["explore"], "Explore");
-    assert.equal(AGENT_TYPE_OPENCODE_TO_CLAUDE["plan"], "Plan");
-  });
 });
 
 // ── SSE processor: test the actual createSseProcessor from ./stream ─────────
@@ -1554,7 +1575,8 @@ describe("SSE processor: error handling", () => {
       delta: { type: "input_json_delta", partial_json: '{"file_path": "/x"}' },
     }));
     out += proc.feedChunk(sseEvent("content_block_stop", { type: "content_block_stop", index: 1 }));
-    assert.ok(messages.some((m) => m.includes("translator blew up")));
+    assert.ok(messages.some((m) => m.includes("translateToolArgs threw for Read")));
+    assert.ok(!messages.some((m) => m.includes("translator blew up")));
     // And we fall back to emitting the raw (untranslated) JSON so downstream doesn't hang
     assert.deepEqual(finalToolArgs(out, 1), { file_path: "/x" });
   });

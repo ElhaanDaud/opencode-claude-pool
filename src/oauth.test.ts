@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
+import { networkInterfaces } from "node:os";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,6 +119,15 @@ describe("OAuth state verification", () => {
     assert.equal(parsePastedState("abc123#st4te"), "st4te");
     assert.equal(parsePastedState("https://x/callback?code=abc&state=st%3Dte"), "st=te");
     assert.equal(parsePastedState("  abc123  "), null);
+  });
+
+  it("answers on both loopback addresses, as a browser may resolve localhost to either", async (t) => {
+    const hasIpv6 = Object.values(networkInterfaces()).flat().some((entry) => entry?.address === "::1");
+    const server = await startOAuthCallbackServer();
+    t.after(() => server.close());
+    for (const host of ["127.0.0.1", ...(hasIpv6 ? ["[::1]"] : [])]) {
+      assert.equal((await fetch(`http://${host}:${server.port}/callback?state=wrong`)).status, 400, host);
+    }
   });
 
   it("ignores a forged callback and still accepts the real one", async () => {

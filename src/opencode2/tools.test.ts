@@ -76,11 +76,10 @@ const historicInput = (name: string, input: Json, active: string[] = [name]): Js
 
 describe("applyClaudeToolsForV2 tool definitions", () => {
   it("swaps each mapped V2 tool for Claude's wire definition", () => {
-    const names = Object.keys(V2_SCHEMAS).filter((n) => !["patch", "execute", "zeta_mcp", "alpha_mcp"].includes(n));
+    const names = Object.keys(V2_SCHEMAS).filter((n) => !["subagent", "patch", "execute", "zeta_mcp", "alpha_mcp"].includes(n));
     const { parsed, inboundToolNameMap } = apply(names);
     const claude = new Map(getClaudeTools().map((t) => [t.name, t]));
     assert.deepEqual(inboundToolNameMap, {
-      Agent: "subagent",
       Bash: "shell",
       Read: "read",
       Write: "write",
@@ -92,7 +91,7 @@ describe("applyClaudeToolsForV2 tool definitions", () => {
       Skill: "skill",
       AskUserQuestion: "question",
     });
-    assert.equal(parsed.tools.length, 11);
+    assert.equal(parsed.tools.length, 10);
     for (const tool of parsed.tools) assert.deepEqual(tool, claude.get(tool.name));
   });
 
@@ -183,12 +182,13 @@ describe("applyClaudeToolsForV2 history", () => {
     assert.equal(historicInput("grep", { pattern: "a.b", literal: true }).input.pattern, "a\\.b");
   });
 
-  it("maps subagent agent ids to Claude subagent types", () => {
-    const block = historicInput("subagent", { agent: "explore", description: "d", prompt: "p", background: false, sessionID: "ses_1" });
-    assert.equal(block.name, "Agent");
-    assert.deepEqual(block.input, { description: "d", prompt: "p", run_in_background: false, subagent_type: "Explore" });
-    assert.equal(historicInput("subagent", { agent: "general", description: "d", prompt: "p" }).input.subagent_type, "general-purpose");
-    assert.equal(historicInput("subagent", { agent: "custom", description: "d", prompt: "p" }).input.subagent_type, "custom");
+  it("keeps subagent as V2 defines it, so a session can be continued and a model chosen", () => {
+    const input = { agent: "explore", description: "d", prompt: "p", sessionID: "ses_1", model: "anthropic/m" };
+    const { parsed, inboundToolNameMap } = apply(["subagent", "read"], history(toolUse("subagent", input)));
+    assert.deepEqual(parsed.tools.map((t: Json) => t.name), ["Read", "subagent"]);
+    assert.deepEqual(parsed.tools[1], v2Tool("subagent"));
+    assert.deepEqual(parsed.messages[0].content[0], toolUse("subagent", input));
+    assert.deepEqual(inboundToolNameMap, { Read: "read" });
   });
 
   it("translates webfetch, skill, websearch and question", () => {
@@ -282,12 +282,6 @@ describe("wrapV2Response", () => {
     ["WebFetch", { url: "https://x", prompt: "summarise" }, "webfetch", { url: "https://x" }],
     ["WebSearch", { query: "qq", allowed_domains: ["a.com"] }, "websearch", { query: "qq" }],
     ["Skill", { skill: "pdf", args: "x" }, "skill", { id: "pdf" }],
-    ["Agent", { description: "d", prompt: "p", subagent_type: "Explore", model: "haiku", run_in_background: true, isolation: "worktree" }, "subagent", { agent: "explore", description: "d", prompt: "p", background: true }],
-    ["Agent", { description: "d", prompt: "p", subagent_type: "general-purpose" }, "subagent", { agent: "general", description: "d", prompt: "p" }],
-    ["Agent", { description: "d", prompt: "p", subagent_type: "Plan" }, "subagent", { agent: "explore", description: "d", prompt: "p" }],
-    ["Agent", { description: "d", prompt: "p", subagent_type: "statusline-setup" }, "subagent", { agent: "general", description: "d", prompt: "p" }],
-    ["Agent", { description: "d", prompt: "p", subagent_type: "my-custom" }, "subagent", { agent: "my-custom", description: "d", prompt: "p" }],
-    ["Agent", { description: "d", prompt: "p" }, "subagent", { agent: "general", description: "d", prompt: "p" }],
     [
       "AskUserQuestion",
       { questions: [{ question: "Q?", header: "H", multiSelect: true, options: [{ label: "a", description: "A", preview: "p" }] }], answers: {} },

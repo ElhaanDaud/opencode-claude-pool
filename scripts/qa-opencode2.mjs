@@ -91,13 +91,17 @@ function messageStream(model, blocks, stopReason) {
 }
 
 const textStep = (text = FAKE_TEXT) => ({ blocks: [{ type: "text", text }] });
-const toolStep = (name, input) => ({ blocks: [{ type: "tool_use", id: "toolu_fake1", name, input }], stop: "tool_use" });
+const toolStep = (name, input, id = "toolu_fake1") => ({ blocks: [{ type: "tool_use", id, name, input }], stop: "tool_use" });
 const errorStep = (status, headers = {}) => ({ status, headers });
+
+const blocksOf = (body) => (body?.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content) }]));
+const resultText = (block) => (typeof block?.content === "string" ? block.content : (block?.content ?? []).map((b) => b.text ?? "").join("\n"));
 
 /**
  * `script` entries are consumed per main (tool-bearing) request; the last one
  * repeats. V2 also sends a tool-less title request alongside each prompt; it
- * always gets plain text so it cannot shift the script.
+ * always gets plain text so it cannot shift the script. A function is asked
+ * for each main request's step instead.
  */
 function startFake(script) {
   const requests = [];
@@ -119,9 +123,9 @@ function startFake(script) {
 
       if (url.pathname.endsWith("/messages")) {
         const isMain = (body?.tools?.length ?? 0) > 0;
-        const step = isMain ? script[Math.min(calls++, script.length - 1)] : textStep("Title");
+        const step = !isMain ? textStep("Title") : typeof script === "function" ? script(body, req) : script[Math.min(calls++, script.length - 1)];
         if (step.status) {
-          const type = step.status === 429 ? "rate_limit_error" : "api_error";
+          const type = { 401: "authentication_error", 429: "rate_limit_error" }[step.status] ?? "api_error";
           res.writeHead(step.status, { "content-type": "application/json", ...step.headers });
           res.end(JSON.stringify({ type: "error", error: { type, message: "fake error" } }));
           return;
@@ -138,7 +142,12 @@ function startFake(script) {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
         res.end(messageStream(model, step.blocks, step.stop ?? "end_turn"));
       } else if (url.pathname.includes("/oauth/token")) {
-        json(res, 200, { access_token: "refreshed-access", refresh_token: "refreshed-refresh", expires_in: 3600 });
+        // A login's first token is expired on arrival, so using it takes a refresh.
+        if (raw.includes("authorization_code")) json(res, 200, { access_token: "login-access", refresh_token: "login-refresh", expires_in: 1 });
+        else json(res, 200, { access_token: "refreshed-access", refresh_token: "refreshed-refresh", expires_in: 3600 });
+      } else if (url.pathname === "/qa-page") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("QA-PAGE-4817");
       } else if (url.pathname.includes("profile")) {
         json(res, 200, { account: { uuid: "fake-uuid", email: "fake@example.invalid" }, organization: { uuid: "fake-org" } });
       } else if (url.pathname.includes("usage")) {
@@ -154,6 +163,7 @@ function startFake(script) {
     const port = server.address().port;
     resolve({
       url: `http://127.0.0.1:${port}`,
+      tokenRequests: () => requests.filter((r) => r.path.includes("/oauth/token")).map((r) => r.raw),
       messages: () => requests.filter((r) => r.path.endsWith("/messages")),
       main: () => requests.filter((r) => r.path.endsWith("/messages") && (r.body?.tools?.length ?? 0) > 0),
       close: () => new Promise((done) => { for (const s of sockets) s.destroy(); server.close(() => done()); }),
@@ -163,7 +173,7 @@ function startFake(script) {
 
 // ── isolated environment ────────────────────────────────────────────
 
-async function makeEnv({ script = [textStep()], plugin = true, creds = true } = {}) {
+async function makeEnv({ script = [textStep()], plugin = true, creds = true, expiresAt = Date.now() + 3600e3 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "qa-oc2-"));
   const dirs = {
     root,
@@ -179,6 +189,8 @@ async function makeEnv({ script = [textStep()], plugin = true, creds = true } = 
     fs.mkdirSync(d, { recursive: true });
   }
   fs.writeFileSync(path.join(dirs.bin, "security"), SECURITY_STUB, { mode: 0o755 });
+  // A login must not open the user's browser.
+  for (const opener of ["open", "xdg-open"]) fs.writeFileSync(path.join(dirs.bin, opener), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const fake = await startFake(script);
   const env = {
     PATH: [dirs.bin, process.env.PATH].filter(Boolean).join(path.delimiter),
@@ -194,6 +206,7 @@ async function makeEnv({ script = [textStep()], plugin = true, creds = true } = 
     CLAUDE_POOL_ACCOUNTS_DIR: dirs.accounts,
     CLAUDE_POOL_STATE_PATH: dirs.statePath,
     ANTHROPIC_TOKEN_URL: `${fake.url}/v1/oauth/token`,
+    ANTHROPIC_AUTHORIZE_URL: `${fake.url}/oauth/authorize`,
     ANTHROPIC_PROFILE_URL: `${fake.url}/api/oauth/profile`,
     ANTHROPIC_USAGE_URL: `${fake.url}/api/oauth/usage`,
     // The fake API stands in for Anthropic's, which alone gets the login by default.
@@ -203,7 +216,7 @@ async function makeEnv({ script = [textStep()], plugin = true, creds = true } = 
   if (opts.placeholder) env.ANTHROPIC_API_KEY = "oauth-placeholder";
   if (creds) {
     fs.writeFileSync(path.join(dirs.claude, ".credentials.json"), JSON.stringify({
-      claudeAiOauth: { accessToken: "fake-access", refreshToken: "fake-refresh", expiresAt: Date.now() + 3600e3 },
+      claudeAiOauth: { accessToken: "fake-access", refreshToken: "fake-refresh", expiresAt },
     }), { mode: 0o600 });
   }
   const config = { providers: { anthropic: { settings: { baseURL: `${fake.url}/v1` } } } };
@@ -397,6 +410,145 @@ const scenarios = {
       if (!reqs[1]) problems.push(`no follow-up request (${reqs.length} total)`);
       else if (!JSON.stringify(reqs[1].body?.messages ?? []).includes('"tool_result"')) problems.push("follow-up request carries no tool_result");
       return done(problems, `${reqs.length} request(s), tools sent=[${toolNames(reqs[0])}]`);
+    } finally { await e.cleanup(); }
+  },
+
+  async "every-tool"() {
+    let e;
+    // Each step answers the results so far, so the script follows the conversation, not a counter.
+    const calls = [
+      ["Read", () => ({ file_path: path.join(e.project, "needle.txt") }), /QA-NEEDLE-4817/],
+      ["Edit", () => ({ file_path: path.join(e.project, "needle.txt"), old_string: "before", new_string: "after" }), /./],
+      ["Glob", () => ({ pattern: "**/*.txt" }), /needle\.txt/],
+      ["Grep", () => ({ pattern: "qa-needle", "-i": true, glob: "*.txt", output_mode: "content" }), /QA-NEEDLE-4817/],
+      ["Bash", () => ({ command: "echo QA-$((4800+17)) && pwd", description: "echo" }), /QA-4817[\s\S]*project/],
+      ["WebFetch", () => ({ url: `${e.fake.url}/qa-page`, prompt: "read it" }), /QA-PAGE-4817/],
+      ["Skill", () => ({ skill: "qa-skill" }), /QA-SKILL-4817/],
+      ["subagent", () => ({ agent: "general", description: "child", prompt: "QA-CHILD first" }), /ses_/],
+      ["subagent", (body) => ({
+        agent: "general", description: "child", prompt: "QA-CHILD again",
+        sessionID: resultText(blocksOf(body).find((b) => b.tool_use_id === "toolu_7")).match(/ses_\w+/)?.[0] ?? "none",
+      }), /ses_/],
+    ];
+    const isChild = (body) => /QA-CHILD/.test(blocksOf(body).find((b) => b.type === "text" && !b.text.startsWith("<"))?.text ?? "");
+    const script = (body) => {
+      if (isChild(body)) return textStep("CHILD-OK");
+      const next = blocksOf(body).filter((b) => b.type === "tool_result").length;
+      return calls[next] ? toolStep(calls[next][0], calls[next][1](body), `toolu_${next}`) : textStep();
+    };
+    e = await makeEnv({ script });
+    try {
+      fs.writeFileSync(path.join(e.project, "needle.txt"), "QA-NEEDLE-4817 before\n");
+      const skill = path.join(e.project, ".opencode", "skills", "qa-skill");
+      fs.mkdirSync(skill, { recursive: true });
+      fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: qa-skill\ndescription: QA only\n---\nQA-SKILL-4817\n");
+      const r = await prompt(e, "Use every tool.");
+      const parents = e.fake.main().filter((q) => !isChild(q.body));
+      if (parents.length === 0) return noRequest(r);
+      const last = parents.reduce((a, b) => (blocksOf(b.body).length > blocksOf(a.body).length ? b : a));
+      const results = blocksOf(last.body).filter((b) => b.type === "tool_result");
+      const problems = calls.flatMap(([name, , expected], i) => {
+        const result = results.find((b) => b.tool_use_id === `toolu_${i}`);
+        if (!result) return [`${name}#${i}: no result`];
+        const text = resultText(result);
+        return result.is_error || !expected.test(text) ? [`${name}#${i}: "${brief(text, 200)}"`] : [];
+      });
+      if (!/after/.test(fs.readFileSync(path.join(e.project, "needle.txt"), "utf8"))) problems.push("Edit did not change the file");
+      const children = e.fake.main().filter((q) => isChild(q.body));
+      if (!children.some((q) => /QA-CHILD first[\s\S]*QA-CHILD again/.test(JSON.stringify(q.body.messages)))) problems.push("the subagent's session was not continued");
+      if (children.some((q) => q.headers.authorization !== "Bearer fake-access")) problems.push("a subagent request lacks the login");
+      return done(problems, `${results.length} results, ${children.length} subagent request(s)`);
+    } finally { await e.cleanup(); }
+  },
+
+  async "pool-401"() {
+    // The stored access token is refused; its refresh must be sent, saved and used on the same account.
+    const e = await makeEnv({ creds: false, script: (_body, req) => (req.headers.authorization === "Bearer refreshed-access" ? textStep() : errorStep(401)) });
+    try {
+      seedAccounts(e, ["a"]);
+      const bad = safetyCheck(e, ["a"]);
+      if (bad) return fail(bad);
+      const r = await prompt(e, "Say hello.", { timeout: RETRY_TIMEOUT_MS });
+      const refreshes = e.fake.tokenRequests();
+      const problems = [];
+      if (!r.output.includes(FAKE_TEXT)) problems.push(`V2 did not print the fake text ("${brief(r.output, 200)}")`);
+      if (refreshes.length !== 1 || !refreshes[0].includes("fake-refresh-a")) problems.push(`${refreshes.length} refresh request(s)`);
+      return done(problems, `auth=[${e.fake.main().map((q) => q.headers.authorization)}], refreshes=${refreshes.length}`);
+    } finally { await e.cleanup(); }
+  },
+
+  async "expired-cli"() {
+    const e = await makeEnv({ expiresAt: Date.now() - 1000 });
+    try {
+      const r = await prompt(e, "Say hello.", { timeout: RETRY_TIMEOUT_MS });
+      const problems = [];
+      if (e.fake.messages().length > 0) problems.push("a request was sent with an expired login");
+      if (e.fake.tokenRequests().length > 0) problems.push("Claude Code's login was refreshed");
+      if (!/claude|log ?in/i.test(r.output.replace(/^>.*$/m, ""))) problems.push("no advice on logging in");
+      if (r.timedOut) problems.push("V2 never gave up");
+      return done(problems, `V2 printed: "${brief(r.output, 240)}"`);
+    } finally { await e.cleanup(); }
+  },
+
+  async "api-key"() {
+    const e = await makeEnv();
+    try {
+      const r = await prompt(e, "Say hello.", { env: { ANTHROPIC_API_KEY: "sk-ant-qa-user-key" } });
+      const req = e.fake.main()[0];
+      if (!req) return noRequest(r);
+      const problems = [];
+      if (req.headers["x-api-key"] !== "sk-ant-qa-user-key") problems.push("the user's key was not sent");
+      if (req.headers.authorization) problems.push("a login was sent beside the key");
+      if (toolNames(req).includes("Bash")) problems.push("the request was rewritten");
+      return done(problems, `tools=[${toolNames(req)}]`);
+    } finally { await e.cleanup(); }
+  },
+
+  async login() {
+    const e = await makeEnv({ creds: false });
+    try {
+      // On a slow first start V2 stops waiting for plugins after ~5s and answers
+      // without their methods, so a first miss is retried as a user would.
+      const signIn = async () => {
+        const child = spawn(opts.bin, ["auth", "login", "anthropic", "--method", "claude-pro-max", "--standalone"], { cwd: e.project, env: { ...e.env, COLUMNS: "4000" }, stdio: ["ignore", "pipe", "pipe"] });
+        let output = "";
+        let hit = null;
+        const exited = new Promise((resolve) => child.on("close", resolve));
+        const timer = setTimeout(() => child.kill("SIGKILL"), RUN_TIMEOUT_MS);
+        const onData = (chunk) => {
+          output += chunk;
+          const found = strip(output).match(/http:\/\/127\.0\.0\.1:\d+\/oauth\/authorize\?[^\s"]+(?=\s)/);
+          if (!found || hit) return;
+          const url = new URL(found[0]);
+          const back = new URL(url.searchParams.get("redirect_uri"));
+          // Browsers may take either address of localhost; IPv4 is the one Linux used to refuse.
+          back.hostname = "127.0.0.1";
+          back.search = new URLSearchParams({ code: "qa-code", state: url.searchParams.get("state") }).toString();
+          hit = fetch(back).then((res) => `HTTP ${res.status}`, (err) => `failed: ${err.cause?.code ?? err.message}`);
+        };
+        child.stdout.on("data", onData);
+        child.stderr.on("data", onData);
+        const code = await exited;
+        clearTimeout(timer);
+        return { output, hit, code };
+      };
+      let attempts = 1;
+      let { output, hit, code } = await signIn();
+      while (!hit && attempts < 4 && /not found/.test(output)) {
+        attempts += 1;
+        ({ output, hit, code } = await signIn());
+      }
+      if (!hit) return fail(`no sign-in URL printed: "${brief(strip(output), 300)}"`);
+      const callback = await hit;
+      const r = await prompt(e, "Say hello.");
+      const auth = e.fake.main()[0]?.headers.authorization;
+      const refreshes = e.fake.tokenRequests().filter((raw) => raw.includes("login-refresh")).length;
+      const problems = [];
+      if (callback !== "HTTP 200") problems.push(`callback ${callback}`);
+      if (code !== 0) problems.push(`login exited ${code}: "${brief(strip(output).slice(-300), 300)}"`);
+      if (auth !== "Bearer refreshed-access") problems.push(`authorization=${auth} (V2 printed: "${brief(r.output)}")`);
+      if (refreshes !== 1) problems.push(`the login was refreshed ${refreshes} times`);
+      return done(problems, `callback ${callback}, sent as ${auth}, refreshes=${refreshes}, login attempts=${attempts}`);
     } finally { await e.cleanup(); }
   },
 

@@ -19,6 +19,7 @@ Object.defineProperty(process, "platform", { value: "linux" });
 // Refreshes run through curl, so they need a real endpoint. It rejects every
 // refresh token unless `renewTokens` is set, then mints `access-<label>-renewed`.
 let renewTokens = false;
+let tokenEndpointDown = false;
 let refreshCalls: string[] = [];
 const tokenServer = http.createServer((req, res) => {
   let raw = "";
@@ -27,6 +28,11 @@ const tokenServer = http.createServer((req, res) => {
     const refreshToken = String(JSON.parse(raw).refresh_token);
     refreshCalls.push(refreshToken);
     res.setHeader("content-type", "application/json");
+    if (tokenEndpointDown) {
+      res.statusCode = 503;
+      res.end("{}");
+      return;
+    }
     if (!renewTokens) {
       res.statusCode = 400;
       res.end(JSON.stringify({ error: "invalid_grant", error_description: "Refresh token not found or invalid" }));
@@ -54,6 +60,7 @@ beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), "rotation-loop-"));
   process.env.HOME = home;
   renewTokens = false;
+  tokenEndpointDown = false;
   refreshCalls = [];
 });
 
@@ -161,6 +168,18 @@ describe("pool rotation: 401/403 penalties need another account to succeed", () 
     assert.equal(status, 200);
     assert.deepEqual(tried, ["alice", "alice-renewed", "bob"]);
     assert.equal(accountState("alice")?.disabled, true);
+  });
+
+  it("cools the account instead of disabling it when the token endpoint is down", async () => {
+    tokenEndpointDown = true;
+    const { status, tried } = await sendWith({ alice: OAUTH_UNSUPPORTED, bob: OK });
+
+    assert.equal(status, 200);
+    assert.deepEqual(tried, ["alice", "bob"]);
+    const alice = accountState("alice");
+    assert.equal(alice?.disabled, false);
+    const wait = (alice?.cooldownUntil ?? 0) - Date.now();
+    assert.ok(wait > 0 && wait <= 60_000, `cooldown of ${wait}ms`);
   });
 
   it("does not disable the first account when the next one is merely rate-limited", async () => {
@@ -292,12 +311,13 @@ describe("pool rotation: in-place retries share one wait budget per request", ()
   }
 
   it("retries a short reset in place, then rotates once the budget is spent", async () => {
+    const startedAt = Date.now();
     const { result, waits } = await recordingWaits(() => sendWith({ alice: limited("4"), bob: OK }));
 
     assert.equal(result.status, 200);
     assert.deepEqual(result.tried, ["alice", "alice", "alice", "bob"]);
     assert.deepEqual(waits, [4000, 4000]);
-    assert.ok((accountState("alice")?.cooldownUntil ?? 0) > Date.now());
+    assert.ok((accountState("alice")?.cooldownUntil ?? 0) >= startedAt + 4000);
   });
 
   it("traces the pool's retries and rotation, and counts every send", async () => {

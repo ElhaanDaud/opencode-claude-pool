@@ -329,7 +329,7 @@ export function startOAuthCallbackServer(): Promise<OAuthCallbackServer> {
 
     let expectedState: string | null = null;
 
-    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const onRequest = (req: IncomingMessage, res: ServerResponse) => {
       const url = new URL(req.url || "/", `http://localhost`);
 
       if (url.pathname === "/callback") {
@@ -364,16 +364,24 @@ export function startOAuthCallbackServer(): Promise<OAuthCallbackServer> {
 
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("Not found");
-    });
+    };
+    // The browser may resolve "localhost" to either loopback address, and
+    // listening on the name takes only the first: ::1 on most Linux systems.
+    const server = createServer(onRequest);
+    const server6 = createServer(onRequest);
+    const stopListening = () => {
+      server.close();
+      server6.close();
+    };
 
     // Timeout: close the server after 5 minutes if no code arrives
     const timeout = setTimeout(() => {
       codeReject?.(new Error("OAuth callback timed out after 5 minutes"));
-      server.close();
+      stopListening();
     }, 5 * 60 * 1000);
 
     // Listen on port 0 = OS assigns an ephemeral port
-    server.listen(0, "localhost", () => {
+    server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
       if (!addr || typeof addr === "string") {
         reject(new Error("Failed to get server address"));
@@ -384,7 +392,7 @@ export function startOAuthCallbackServer(): Promise<OAuthCallbackServer> {
       const { automaticUrl, manualUrl, verifier, state } = buildAuthUrls(port);
       expectedState = state;
 
-      resolve({
+      const ready = () => resolve({
         url: automaticUrl,
         manualUrl,
         verifier,
@@ -394,12 +402,16 @@ export function startOAuthCallbackServer(): Promise<OAuthCallbackServer> {
         close: () => {
           clearTimeout(timeout);
           codeReject?.(new Error("OAuth callback cancelled"));
-          server.close();
+          stopListening();
         },
       });
+      // Without IPv6 the browser uses 127.0.0.1, so that alone is enough.
+      server6.once("error", ready);
+      server6.listen(port, "::1", ready);
     });
 
     server.on("error", (err) => {
+      clearTimeout(timeout);
       reject(err);
     });
   });

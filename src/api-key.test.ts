@@ -142,6 +142,28 @@ describe("OAuth placeholder", () => {
     assert.equal(process.env.ANTHROPIC_API_KEY, undefined);
   });
 
+  it("is replaced by the stored key when the login becomes an API key after loading", async () => {
+    let auth: unknown = { type: "oauth", access: "a", refresh: "r", expires: Date.now() + 3_600_000 };
+    const hooks = await plugin.server({ client: authStore(null).client });
+    const loaded = await hooks.auth.loader((async () => auth) as never, { models: {} }) as { fetch: typeof fetch };
+    auth = { type: "api", key: KEY };
+    const realFetch = globalThis.fetch;
+    let sent: Headers | undefined;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      sent = new Headers(init?.headers);
+      return new Response("{}");
+    }) as typeof fetch;
+    try {
+      await loaded.fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST", headers: { "x-api-key": "oauth-placeholder", "x-kept": "1" }, body: "{}",
+      });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assert.equal(sent?.get("x-api-key"), KEY);
+    assert.equal(sent?.get("x-kept"), "1");
+  });
+
   it("puts back the user's own ANTHROPIC_API_KEY", async () => {
     process.env.ANTHROPIC_API_KEY = "sk-ant-api03-FROM-ENV";
     const store = authStore({ type: "api", key: KEY });

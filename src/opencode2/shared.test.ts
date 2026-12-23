@@ -209,7 +209,7 @@ describe("OpenCode 2: request rewrite (prepareRequest)", () => {
     const hooks = await load();
     const forced = {
       ...PLAIN,
-      model: "claude-opus-5-5",
+      model: "claude-opus-4-6",
       tools: [{ name: "shell", description: "run", input_schema: { type: "object", properties: {} } }],
       tool_choice: { type: "any" },
       thinking: { type: "enabled", budget_tokens: 2048 },
@@ -302,11 +302,12 @@ describe("OpenCode 2: pool rotation (settlePoolResponse)", () => {
     const sent = stubFetch((token) => (token === "alice" ? limited("4") : OK));
     const hooks = await load();
 
+    const startedAt = Date.now();
     const { result, waits } = await recordingWaits(() => through(hooks));
     assert.equal(result, 200);
     assert.deepEqual(sent.map((s) => s.token), ["alice", "alice", "alice", "bob"]);
     assert.deepEqual(waits, [4000, 4000]);
-    assert.ok((accountState("alice")?.cooldownUntil ?? 0) > Date.now());
+    assert.ok((accountState("alice")?.cooldownUntil ?? 0) >= startedAt + 4000);
   });
 });
 

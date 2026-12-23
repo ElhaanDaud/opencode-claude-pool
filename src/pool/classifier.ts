@@ -106,14 +106,14 @@ function resolveRetryAfter(headers: unknown, now: number): ResetWindow | undefin
 }
 
 /**
- * The account-level verdict. Anything other than "allowed" means this account
- * is out for the current window, which no amount of retrying or token
+ * The account-level verdict. Anything other than "allowed" or "allowed_warning"
+ * (still served, but near the limit) means this account is out for the current window, which no amount of retrying or token
  * refreshing can clear — only using a different account will.
  */
 export function unifiedStatusRejects(headers: unknown): boolean {
   try {
     const status = readHeader(headers, UNIFIED_STATUS_HEADER);
-    return typeof status === "string" && status.trim().toLowerCase() !== "allowed";
+    return typeof status === "string" && !["allowed", "allowed_warning"].includes(status.trim().toLowerCase());
   } catch {
     return false;
   }

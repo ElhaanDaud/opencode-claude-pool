@@ -92,6 +92,11 @@ export const MAX_OPEN_TOOL_BLOCKS = 32;
 /** A response over one of the limits above; reported, never truncated. */
 export class ResponseLimitError extends Error {}
 
+/** A name from outside, such as "constructor", must not find what every object inherits. */
+export function ownEntry<T>(map: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
 const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
 const safeToolName = (name: string) => /^[a-zA-Z0-9_.-]{1,128}$/.test(name) ? name : "unknown";
 
@@ -189,7 +194,7 @@ export function createSseProcessor(deps: StreamProcessorDeps) {
       const claudeName: string = rec.content_block.name || "";
       if (!Number.isSafeInteger(idx) || idx < 0) return fail(`Invalid tool index for ${safeToolName(claudeName)}`);
       if (toolBlocks.size >= MAX_OPEN_TOOL_BLOCKS) return fail(`Open tool call limit ${MAX_OPEN_TOOL_BLOCKS} exceeded at ${safeToolName(claudeName)}`);
-      const mapped = deps.inboundToolNameMap[claudeName] || claudeName;
+      const mapped = ownEntry(deps.inboundToolNameMap, claudeName) || claudeName;
       rec.content_block.name = mapped;
       if (rec.content_block.input === undefined) rec.content_block.input = {};
       toolBlocks.set(idx, { toolName: claudeName, partialJson: "", bytes: 0 });
@@ -234,8 +239,8 @@ export function createSseProcessor(deps: StreamProcessorDeps) {
         let translated: string;
         try {
           translated = deps.translateToolArgs(state.partialJson, state.toolName);
-        } catch (e) {
-          deps.debug?.(`translateToolArgs threw for ${state.toolName}: ${e instanceof Error ? e.message : String(e)}`);
+        } catch {
+          deps.debug?.(`translateToolArgs threw for ${safeToolName(state.toolName)}; arguments passed through unchanged`);
           translated = state.partialJson;
         }
         const synthDelta = {
@@ -342,9 +347,9 @@ export function translateJsonMessage(body: string, deps: StreamProcessorDeps): s
   }
   if (!message || message.type !== "message" || !Array.isArray(message.content)) return body;
   for (const block of message.content as Array<Record<string, unknown>>) {
-    if (!block || block.type !== "tool_use" || typeof block.name !== "string" || !(block.name in deps.inboundToolNameMap)) continue;
+    if (!block || block.type !== "tool_use" || typeof block.name !== "string" || !Object.hasOwn(deps.inboundToolNameMap, block.name)) continue;
     const name = block.name;
-    const input = JSON.stringify(block.input);
+    const input = JSON.stringify(block.input ?? {});
     if (byteLength(input) > MAX_TOOL_INPUT_BYTES) {
       throw new ResponseLimitError(`Tool input limit ${MAX_TOOL_INPUT_BYTES} bytes exceeded: ${byteLength(input)} bytes for ${safeToolName(name)}`);
     }

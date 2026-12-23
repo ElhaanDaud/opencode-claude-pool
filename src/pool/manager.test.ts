@@ -384,6 +384,16 @@ describe("rotation manager token acquisition", () => {
     assert.equal(h.refreshCalls.length, 1);
   });
 
+  it("doesn't hand a rejected token back from a refresh that was already running", async (t) => {
+    const h = harness(t, [record("alice")]);
+    const running = h.manager.refreshLabel("alice");
+    const retried = h.manager.refreshLabel("alice", "access-alice");
+
+    assert.equal((await running).access, "access-alice");
+    assert.equal((await retried).access, "access-alice-v2");
+    assert.deepEqual(h.refreshCalls, ["refresh-alice"]);
+  });
+
   it("clears the journal once the refresh is committed", async (t) => {
     const h = harness(t, [record("alice", { expires: NOW - 1 })]);
 
@@ -410,8 +420,11 @@ describe("rotation manager token acquisition", () => {
 
   it("commits the new tokens even when the journal cannot be written", async (t) => {
     const h = harness(t, [record("alice", { expires: NOW - 1 })]);
-    // A directory in the journal's place makes the final rename fail.
-    fs.mkdirSync(h.journalPath);
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === h.journalPath) throw new Error("disk full");
+      return rename(from, to);
+    });
 
     const tokens = await h.manager.refreshLabel("alice");
 
@@ -644,6 +657,19 @@ describe("rotation manager journal replay", () => {
     assert.deepEqual(h.refreshCalls, []);
     assert.equal(fs.existsSync(h.journalPath), false);
   });
+
+  for (const [what, content] of [["damaged", '{"label":"alice","tokens":{"acc'], ["not a refresh journal", "{}"]] as const) {
+    it(`keeps a journal that is ${what} instead of overwriting it`, async (t) => {
+      const h = harness(t, [record("alice", { expires: NOW - 1 })]);
+      fs.writeFileSync(h.journalPath, content);
+
+      await h.manager.refreshLabel("alice");
+
+      const aside = setAsideJournals(h.journalPath);
+      assert.equal(aside.length, 1);
+      assert.equal(fs.readFileSync(aside[0]!, "utf8"), content);
+    });
+  }
 
   it("sets aside a journal for an account that is no longer enrolled", async (t) => {
     const h = harness(t, [record("alice", { expires: NOW - 1 })]);
