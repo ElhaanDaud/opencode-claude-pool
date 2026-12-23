@@ -17,12 +17,20 @@ it("fails explicitly on duplicate or invalid tool indices", () => {
   }
 });
 
-it("fails explicitly on an abandoned tool and does not leak a partial trailing delta", () => {
-  const p = createSseProcessor(deps);
-  p.feedChunk(start(1) + delta(1, "secret") + 'event: content_block_delta\ndata: {"partial_json":"secret');
-  const output = p.flush();
-  assert.match(output, /event: error/);
-  assert.doesNotMatch(output, /secret/);
+it("just ends when the upstream closes mid-call, so the host recovers and the cut-off call never runs", async () => {
+  const warnings: string[] = [];
+  const done = start(1) + delta(1, '{"command":"ls"}') + stop(1);
+  const cut = start(2) + delta(2, '{"command":"rm -rf secret') + 'event: content_block_delta\ndata: {"partial_json":"secret';
+  const body = new Response(done + cut).body!;
+  const output = await new Response(translateSseStream(body, { ...deps, warn: (s) => warnings.push(s) }, { keepaliveMs: 0 })).text();
+
+  assert.doesNotMatch(output, /event: error|secret/);
+  assert.ok(output.includes(JSON.stringify('{"command":"ls"}')), "the finished call is delivered");
+  assert.equal(output.match(/event: content_block_start/g)?.length, 2);
+  assert.equal(output.match(/event: content_block_stop/g)?.length, 1);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /ended early.*tool=Bash/);
+  assert.doesNotMatch(warnings[0]!, /secret/);
 });
 
 it("fails explicitly when a pending frame or assembled tool input exceeds its limit", () => {

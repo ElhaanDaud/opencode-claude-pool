@@ -1963,6 +1963,7 @@ const OpenCodeClaudeBridge = async ({ client }: { client: PluginClient }) => {
               translateToolArgs: (json: string, name: string) => ownEntry(inboundToolNameMap, name)
                 ? translateToolArgsJsonString(json, name, declaredToolFields[name]) : json,
               debug: (msg: string) => log("debug", `[opencode-claude-bridge] stream: ${msg}`),
+              warn: (msg: string) => log("warn", `[opencode-claude-bridge] stream: ${msg}`),
             };
             // Only what the bridge understands is rewritten: a JSON message as a
             // whole, an event stream event by event. Any other body is

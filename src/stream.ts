@@ -78,6 +78,9 @@ export type StreamProcessorDeps = {
    * sink is wired to the server log.
    */
   debug?: (msg: string) => void;
+
+  /** As `debug`, for what an operator should see without asking; defaults to it. */
+  warn?: (msg: string) => void;
 };
 
 // Large Write calls are legitimate, but model output is bounded by max_tokens.
@@ -304,17 +307,18 @@ export function createSseProcessor(deps: StreamProcessorDeps) {
     clearPending();
     afterCR = false;
     if (toolBlocks.size > 0) {
-      // The upstream disconnected mid-tool_use without sending
-      // content_block_stop, so we never emitted a synthetic translated
-      // delta for these blocks. The consumer will see the start but no
-      // completed args. Surface it so the operator isn't debugging a
-      // ghost.
+      // The upstream closed mid-call. The held arguments are dropped, never
+      // sent, so the call can't run, and the stream just ends: both hosts
+      // recover from that by themselves and keep the results of calls that
+      // already finished. An error event stops OpenCode 1's turn, and one it
+      // retries would run those finished calls again.
       const orphaned = Array.from(toolBlocks.entries()).map(
         ([idx, s]) => `index=${idx} tool=${safeToolName(s.toolName)} bufferedBytes=${s.bytes}`,
       );
-      deps.debug?.(`flush: ${toolBlocks.size} tool_use block(s) abandoned mid-stream: ${orphaned.join("; ")}`);
-      const state = toolBlocks.values().next().value as ToolBlockState;
-      return fail(`Truncated tool input for ${safeToolName(state.toolName)}: ${state.bytes} bytes buffered`);
+      (deps.warn ?? deps.debug)?.(`Anthropic's response ended early, so the unfinished call is not run; ${toolBlocks.size} tool_use block(s) abandoned mid-stream: ${orphaned.join("; ")}`);
+      toolBlocks.clear();
+      bufferedBytes = 0;
+      return "";
     }
     return remaining;
   }

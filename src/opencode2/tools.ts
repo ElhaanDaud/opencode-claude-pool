@@ -330,6 +330,7 @@ export async function wrapV2Response(response: Response, inboundToolNameMap: Rec
     inboundToolNameMap,
     translateToolArgs,
     debug: (msg: string) => log("debug", `[opencode-claude-bridge] stream: ${msg}`),
+    warn: (msg: string) => log("warn", `[opencode-claude-bridge] stream: ${msg}`),
   };
   if (contentType === "application/json") return translateJsonResponse(response, deps);
   if (contentType !== "text/event-stream") return response;
